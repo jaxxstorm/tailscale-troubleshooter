@@ -1,0 +1,88 @@
+schema: spec-driven
+
+context: |
+  Product: a local Python CLI that diagnoses connectivity failures between two
+  Tailscale devices and returns prioritized, safe remediation guidance.
+
+  Runtime:
+  - Python 3.11+ with Typer and Rich.
+  - The local Tailscale CLI provides read-only diagnostics.
+  - Tavily retrieves current official Tailscale documentation and, after
+    configuration causes are eliminated, Tailscale GitHub material.
+  - Nebius Token Factory models synthesize sanitized diagnostic evidence and
+    retrieved sources; they are not an authority that replaces evidence.
+  - Credentials are environment variables and must never appear in source,
+    OpenSpec artifacts, output, or logs.
+
+  Diagnostic scope:
+  - Daemon health, login and tailnet state, peer identity and reachability.
+  - Direct versus DERP paths, NAT and firewall conditions.
+  - ACLs/grants, MagicDNS/DNS, subnet routing, and exit-node configuration.
+  - Tailscale version, platform, and relevant command errors.
+
+  Diagnostic workflow:
+  1. Collect and sanitize local Tailscale evidence.
+  2. Evaluate user error and configuration causes first, including daemon/login
+     state, peer targeting, ACLs/grants, DNS, routes, exit nodes, NAT/firewall,
+     and direct-versus-DERP connectivity.
+  3. Retrieve official Tailscale documentation with Tavily and provide
+     source-linked remediation for supported configuration causes.
+  4. Search Tailscale GitHub material only when configuration causes are
+     eliminated, unsupported by the evidence, or the observed behavior
+     contradicts documented behavior.
+  5. Correlate the user's version, platform, symptoms, and diagnostic evidence
+     with retrieved GitHub material. State confidence and affected version
+     ranges when known.
+
+  Safety and privacy:
+  - Redact API keys, auth keys, node keys, cookies, IP addresses where not
+    needed, and other sensitive log fields before external requests.
+  - Tavily and Nebius calls require explicit user opt-in.
+  - The CLI may inspect local state but must not automatically change Tailscale
+    configuration or run disruptive remediation commands.
+  - Clearly distinguish observed evidence, hypotheses, and unresolved checks.
+  - Do not invent Tailscale commands, configuration, or source citations.
+
+  Bug investigation:
+  - Search only repositories in the Tailscale GitHub organization:
+    github.com/tailscale/*.
+  - Use Tavily queries scoped to github.com/tailscale for issues, pull requests,
+    commits, release notes, and source code.
+  - Search exact error text, Tailscale version, operating system, feature area,
+    and observed networking behavior.
+  - Report source URLs, issue or pull-request state, commit references,
+    affected/fixed versions when documented, matching evidence, confidence, and
+    a safe next action.
+  - Never claim a GitHub issue, pull request, or commit is causal unless its
+    documented conditions materially match the sanitized diagnostics.
+  - Clearly state when no relevant Tailscale-org material is found.
+  - Do not search unrelated repositories or attribute failures to external
+    dependencies.
+
+rules:
+  proposal:
+    - Define the connectivity failure domain, target users, non-goals, and safety impact.
+    - State the local-only, offline, and AI-assisted behavior.
+    - Identify any data sent externally and its redaction and consent requirements.
+
+  design:
+    - Define CLI arguments, interactive prompts, human-readable output, JSON output, and exit codes.
+    - Keep local collection, redaction, retrieval, LLM synthesis, diagnosis, and rendering independently testable.
+    - Specify timeouts, retry behavior, cancellation, and fallbacks for unavailable Tailscale, Tavily, and Nebius services.
+    - Preserve evidence and source URLs used for each diagnosis without exposing secrets.
+
+  specs:
+    - Specify expected behavior for applicable daemon, peer, DERP/direct path, NAT/firewall, ACL, DNS, subnet-route, and exit-node failures.
+    - Require redaction before every external-data flow and explicit consent before Tavily or Nebius use.
+    - Require official Tailscale documentation for configuration remediation and source links for every researched claim.
+    - Require configuration remediation before GitHub bug investigation, except for a directly evidenced, version-specific regression.
+    - Require Tavily GitHub queries to be scoped to github.com/tailscale.
+    - Require each bug candidate to distinguish confirmed fixes from open, unverified reports and to link the supporting GitHub source.
+    - Require useful local-only results when external services are disabled or fail.
+
+  tasks:
+    - Include unit tests using sanitized Tailscale diagnostic fixtures and mocked Tavily and Nebius clients.
+    - Include fixtures for correctable ACL, DNS, route, and exit-node failures; indeterminate failures; and version/platform-specific regressions.
+    - Verify GitHub searches are skipped for clear configuration failures and all generated GitHub queries are restricted to github.com/tailscale.
+    - Keep live Tailscale/network/API tests separate, opt-in, credential-gated, and excluded from the default test suite.
+    - Do not add tests that require a real tailnet, API key, or user device by default.

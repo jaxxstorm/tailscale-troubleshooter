@@ -1,0 +1,18 @@
+{
+  "reachable": {
+    "tailscale_ping": "reachable",
+    "tcp": "reachable"
+  },
+  "peer_only": {
+    "tailscale_ping": "reachable",
+    "tcp": "not_run"
+  },
+  "unreachable": {
+    "tailscale_ping": "unreachable",
+    "tcp": "unreachable"
+  },
+  "indeterminate": {
+    "tailscale_ping": "indeterminate",
+    "tcp": "not_run"
+  }
+}

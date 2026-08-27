@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tailscale-troubleshooter"
+version = "0.1.0"
+description = "A safe, AI-assisted Tailscale connectivity troubleshooter."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "langchain>=1.0.0",
+  "langchain-nebius>=0.1.0",
+  "langchain-tavily>=0.2.0",
+  "python-dotenv>=1.0.0",
+  "rich>=13.0.0",
+  "typer>=0.12.0",
+]
+
+[project.scripts]
+tailscale-troubleshooter = "tailscale_troubleshooter.cli:main"
+
+[dependency-groups]
+dev = [
+  "pytest>=8.0.0",
+  "ruff>=0.9.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+  "nebius_integration: credential-gated Nebius Token Factory integration test",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 88
