@@ -27,6 +27,7 @@ from tailscale_troubleshooter.connectivity import (
 from tailscale_troubleshooter.debug import ProviderCache, TraceCollector
 from tailscale_troubleshooter.policy import PolicyAnalysis
 from tailscale_troubleshooter.services import run_configuration_agent
+from tailscale_troubleshooter.streaming import AssessmentReporter
 
 
 def ready_preflight() -> TailscalePreflight:
@@ -304,6 +305,159 @@ def test_agent_reuses_only_first_turn_valid_final_response(
     assert calls == 1
     assert first.conclusion == second.conclusion
     assert any(event["cache_state"] == "hit" for event in trace.public_events())
+
+
+def test_agent_streams_sanitized_final_text_after_a_tool_turn(monkeypatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+    response = json.dumps(
+        {
+            "observations": ["Posture evidence was collected."],
+            "candidate_causes": [],
+            "confidence": "medium",
+            "unresolved_checks": [],
+            "next_steps": ["Review evidence."],
+        }
+    )
+    streamed: list[str] = []
+    milestones: list[str] = []
+
+    class StreamingModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            return type(
+                "Response",
+                (),
+                {"content": "", "tool_calls": [{"id": "1", "name": "source_posture"}]},
+            )()
+
+        def stream(self, messages):
+            midpoint = len(response) // 2
+            return iter(
+                [
+                    type("Chunk", (), {"content": response[:midpoint]})(),
+                    type("Chunk", (), {"content": response[midpoint:]})(),
+                ]
+            )
+
+    result = run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: StreamingModel(),
+        reporter=AssessmentReporter(milestones.append, streamed.append),
+    )
+
+    assert result.conclusion.confidence == "medium"
+    assert "".join(streamed) == response
+    assert milestones == [
+        "Evaluating configuration with Nebius.",
+        "Collecting additional configuration evidence.",
+    ]
+
+
+def test_agent_falls_back_when_a_stream_is_empty(monkeypatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+    response = json.dumps(
+        {
+            "observations": ["Fallback conclusion."],
+            "candidate_causes": [],
+            "confidence": "medium",
+            "unresolved_checks": [],
+            "next_steps": [],
+        }
+    )
+    calls = 0
+
+    class EmptyStreamModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return type(
+                    "Response",
+                    (),
+                    {
+                        "content": "",
+                        "tool_calls": [{"id": "1", "name": "source_posture"}],
+                    },
+                )()
+            return type("Response", (), {"content": response, "tool_calls": []})()
+
+        @staticmethod
+        def stream(messages):
+            return iter(())
+
+    result = run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: EmptyStreamModel(),
+        reporter=AssessmentReporter(),
+    )
+
+    assert calls == 2
+    assert result.conclusion.confidence == "medium"
+
+
+def test_agent_stops_when_streaming_is_interrupted(monkeypatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+
+    class InterruptedModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            return type(
+                "Response",
+                (),
+                {"content": "", "tool_calls": [{"id": "1", "name": "source_posture"}]},
+            )()
+
+        @staticmethod
+        def stream(messages):
+            raise KeyboardInterrupt
+            yield None
+
+    with pytest.raises(KeyboardInterrupt):
+        run_configuration_agent(
+            investigator(),
+            ConfigurationAssessment(),
+            model_factory=lambda **kwargs: InterruptedModel(),
+            reporter=AssessmentReporter(),
+        )
+
+
+def test_streaming_timeout_preserves_collected_evidence(monkeypatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+
+    class TimeoutStreamModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            return type(
+                "Response",
+                (),
+                {"content": "", "tool_calls": [{"id": "1", "name": "source_posture"}]},
+            )()
+
+        @staticmethod
+        def stream(messages):
+            raise TimeoutError
+            yield None
+
+    result = run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: TimeoutStreamModel(),
+        reporter=AssessmentReporter(),
+    )
+
+    assert any(item.source == "source_posture" for item in result.evidence)
+    assert result.warnings[-1].category == "nebius_timeout"
 
 
 def test_agent_limit_produces_inconclusive_conclusion(monkeypatch) -> None:

@@ -100,6 +100,7 @@ def retrieve_acl_remediation(
     requester: Requester | None = None,
     trace: TraceCollector | None = None,
     cache: ProviderCache | None = None,
+    on_progress: Callable[[str], None] | None = None,
 ) -> AclRemediation | None:
     """Retrieve cited guidance only for failed requests with ACL evidence."""
     if not _has_acl_policy_evidence(assessment):
@@ -107,6 +108,8 @@ def retrieve_acl_remediation(
             trace.record("tavily", "skipped", detail={"reason": "ineligible"})
         return None
     remediation = _remediation_for_policy_analysis(assessment)
+    if on_progress:
+        on_progress("Searching official Tailscale ACL guidance.")
     if trace:
         trace.record("tavily", "eligible")
     cache_key = ProviderCache.key(

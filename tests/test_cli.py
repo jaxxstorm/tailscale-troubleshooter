@@ -3,8 +3,10 @@
 import json
 import subprocess
 import sys
+from io import StringIO
 from pathlib import Path
 
+from rich.console import Console
 from typer.testing import CliRunner
 
 from tailscale_troubleshooter import cli
@@ -67,6 +69,23 @@ def test_help_includes_ai_environment_setup() -> None:
     assert "--tavily-timeout" in result.stdout
     assert "Default AI timeout: 30 seconds." in result.stdout
     assert "review-required ACL or grant fragment" in result.stdout
+
+
+def test_interactive_reporter_renders_only_human_output(monkeypatch) -> None:
+    output = StringIO()
+    monkeypatch.setattr(cli, "console", Console(file=output, force_terminal=True))
+
+    reporter, renderer = cli._interactive_reporter(False)
+    assert reporter is not None
+    assert renderer is not None
+    reporter.milestone("Checked requested connectivity.")
+    reporter.assistant_text("Safe final text.")
+    reporter.finish_text()
+    renderer.finish()
+
+    assert "Checked requested connectivity." in output.getvalue()
+    assert "Safe final text." in output.getvalue()
+    assert cli._interactive_reporter(True) == (None, None)
 
 
 def test_question_renders_local_verdict(monkeypatch) -> None:
@@ -225,6 +244,40 @@ def test_configured_nebius_runs_without_an_opt_in_flag(monkeypatch) -> None:
 
     assert result.exit_code == 0
     assert captured["subject"] is assessment
+
+
+def test_interrupted_agent_exits_without_rendering_a_final_result(monkeypatch) -> None:
+    assessment = ConfigurationAssessment()
+
+    class Investigator:
+        def __init__(self, *args):
+            pass
+
+        @staticmethod
+        def initial_evidence():
+            return assessment
+
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: reachable_evaluation()
+    )
+    monkeypatch.setattr(
+        cli, "create_api_client", lambda *args, **kwargs: (object(), None)
+    )
+    monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: True)
+    monkeypatch.setattr(
+        cli,
+        "run_configuration_agent",
+        lambda *args, **kwargs: (_ for _ in ()).throw(KeyboardInterrupt),
+    )
+
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443"])
+
+    assert result.exit_code == 130
+    assert "Connectivity result" not in result.stdout
 
 
 def test_invalid_question_does_not_collect(monkeypatch) -> None:

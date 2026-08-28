@@ -39,6 +39,7 @@ from tailscale_troubleshooter.services import (
     nebius_api_key_configured,
     run_configuration_agent,
 )
+from tailscale_troubleshooter.streaming import AssessmentReporter
 from tailscale_troubleshooter.tavily import (
     DEFAULT_TAVILY_MAX_RESULTS,
     DEFAULT_TAVILY_TIMEOUT,
@@ -57,6 +58,7 @@ AI_SETUP_HELP = (
     "Local policy analysis can show a review-required ACL or grant fragment; it never\n"
     "applies a policy change.\n"
     "Use --debug or TAILSCALE_TROUBLESHOOTER_DEBUG=1 for sanitized provider traces.\n"
+    "Interactive terminals show concise assessment progress and safe final text; JSON does not.\n"
     "You can put the same values in a .env file. Tailscale and Nebius settings are\n"
     "read after ready preflight and available API evidence."
 )
@@ -67,6 +69,40 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+class _InteractiveAssessmentRenderer:
+    """Keep live assessment output concise and separate from the final panel."""
+
+    def __init__(self) -> None:
+        self._streaming_text = False
+
+    def milestone(self, message: str) -> None:
+        if self._streaming_text:
+            console.print()
+            self._streaming_text = False
+        console.print(f"[dim]• {message}[/dim]")
+
+    def assistant_text(self, text: str) -> None:
+        if not self._streaming_text:
+            console.print("[bold green]Assessment[/bold green]")
+            self._streaming_text = True
+        console.print(text, end="", markup=False, highlight=False)
+        console.file.flush()
+
+    def finish(self) -> None:
+        if self._streaming_text:
+            console.print()
+            self._streaming_text = False
+
+
+def _interactive_reporter(
+    json_output: bool,
+) -> tuple[AssessmentReporter | None, _InteractiveAssessmentRenderer | None]:
+    if json_output or not console.is_terminal:
+        return None, None
+    renderer = _InteractiveAssessmentRenderer()
+    return AssessmentReporter(renderer.milestone, renderer.assistant_text), renderer
 
 
 @app.command(epilog=AI_SETUP_HELP)
@@ -142,6 +178,7 @@ def evaluate(
 
     trace = TraceCollector() if debug_enabled(debug) else None
     cache = ProviderCache() if trace else None
+    reporter, renderer = _interactive_reporter(json_output)
     preflight = check_tailscale_connection(timeout=timeout, expected_tailnet=tailnet)
     if not preflight.ready:
         if trace:
@@ -167,7 +204,10 @@ def evaluate(
         raise typer.Exit(1)
 
     evaluation = replace(collect_connectivity(request), preflight=preflight)
+    if reporter:
+        reporter.milestone("Checked requested connectivity.")
     assessment: ConfigurationAssessment | None = None
+    configuration_started = False
     client, warning = create_api_client(preflight, timeout=api_timeout)
     assessment = ConfigurationAssessment()
     if warning:
@@ -180,10 +220,15 @@ def evaluate(
                 detail={"reason": "api_unavailable"},
             )
     elif client:
+        configuration_started = True
+        if reporter:
+            reporter.milestone("Collecting Tailscale configuration evidence.")
         investigator = ConfigurationInvestigator(
             client, preflight, request, api_max_calls
         )
         assessment = investigator.initial_evidence()
+        if reporter and assessment.policy_analysis:
+            reporter.milestone("Evaluated local Tailscale access policy.")
         if evaluation.exit_code:
             assessment.remediation = retrieve_acl_remediation(
                 assessment,
@@ -191,25 +236,38 @@ def evaluate(
                 max_results=tavily_max_results,
                 trace=trace,
                 cache=cache,
+                on_progress=reporter.milestone if reporter else None,
             )
         elif trace:
             trace.record(
                 "tavily", "skipped", detail={"reason": "connectivity_established"}
             )
         if nebius_api_key_configured():
-            assessment = run_configuration_agent(
-                investigator,
-                assessment,
-                model=model,
-                timeout=ai_timeout,
-                max_turns=agent_max_turns,
-                trace=trace,
-                cache=cache,
-            )
+            try:
+                assessment = run_configuration_agent(
+                    investigator,
+                    assessment,
+                    model=model,
+                    timeout=ai_timeout,
+                    max_turns=agent_max_turns,
+                    trace=trace,
+                    cache=cache,
+                    reporter=reporter,
+                )
+            except KeyboardInterrupt:
+                if renderer:
+                    renderer.finish()
+                if not json_output:
+                    console.print("[red]Interrupted.[/red]")
+                raise typer.Exit(130) from None
         elif trace:
             trace.record("nebius", "key_lookup")
             trace.record("nebius", "skipped", detail={"reason": "unconfigured"})
 
+    if reporter and configuration_started:
+        reporter.milestone("Configuration assessment complete.")
+    if renderer:
+        renderer.finish()
     if json_output:
         payload = json.loads(render_json(evaluation))
         if assessment:

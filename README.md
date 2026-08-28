@@ -48,6 +48,20 @@ SHA-256 values, entries use restrictive permissions, failed cache operations are
 ignored, and the cache retains at most 50 entries. Tool turns and unvalidated
 provider responses are never cached.
 
+## Interactive Assessment Progress
+
+When human output is attached to an interactive terminal, the CLI displays a
+small set of safe milestones while it collects configuration evidence, checks
+local policy, retrieves eligible official documentation, and evaluates it with
+Nebius. After an agent tool round, compatible Nebius models can stream the final
+assessment text as it arrives.
+
+Progress and streamed text are suppressed for `--json` and redirected output so
+those modes retain one final document or result. The live display never includes
+tool arguments or results, credentials, raw policy, policy fragments, selectors,
+or command output. Press `Ctrl-C` to stop an interactive assessment; it exits
+with status 130 and does not start another agent turn.
+
 ## Optional Configuration Evaluation
 
 Read-only tailnet configuration evaluation runs automatically after ready local
