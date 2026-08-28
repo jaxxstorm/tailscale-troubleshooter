@@ -7,6 +7,13 @@ from pathlib import Path
 from typer.testing import CliRunner
 
 from tailscale_troubleshooter import cli
+from tailscale_troubleshooter.configuration import (
+    AclRemediation,
+    ApiEvidence,
+    ApiWarning,
+    ConfigurationAssessment,
+    SourceCitation,
+)
 from tailscale_troubleshooter.connectivity import (
     ConnectivityEvaluation,
     ConnectivityRequest,
@@ -15,6 +22,7 @@ from tailscale_troubleshooter.connectivity import (
     TailscalePreflight,
     TailscaleState,
 )
+from tailscale_troubleshooter.policy import PolicyAnalysis
 
 runner = CliRunner()
 
@@ -25,6 +33,15 @@ def reachable_evaluation() -> ConnectivityEvaluation:
         request=request,
         tailscale_ping=ProbeResult("tailscale_ping", ProbeStatus.REACHABLE, "success"),
         tcp=ProbeResult("tcp", ProbeStatus.REACHABLE, "success"),
+    )
+
+
+def unreachable_evaluation() -> ConnectivityEvaluation:
+    request = ConnectivityRequest(target="100.64.0.10", port=443, timeout=5)
+    return ConnectivityEvaluation(
+        request=request,
+        tailscale_ping=ProbeResult("tailscale_ping", ProbeStatus.UNREACHABLE, "failed"),
+        tcp=ProbeResult("tcp", ProbeStatus.UNREACHABLE, "socket_failed"),
     )
 
 
@@ -45,7 +62,10 @@ def test_help_includes_ai_environment_setup() -> None:
     assert "--allow-ai" in result.stdout
     assert "--ai-timeout" in result.stdout
     assert "--tailnet" in result.stdout
-    assert "Default AI timeout: 10 seconds." in result.stdout
+    assert "--allow-api" not in result.stdout
+    assert "--tavily-timeout" in result.stdout
+    assert "Default AI timeout: 30 seconds." in result.stdout
+    assert "review-required ACL or grant fragment" in result.stdout
 
 
 def test_question_renders_local_verdict(monkeypatch) -> None:
@@ -101,7 +121,14 @@ def test_nonready_preflight_skips_target_and_ai_work(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         cli,
-        "evaluate_evidence",
+        "create_api_client",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("API must not run")
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_configuration_agent",
         lambda *args, **kwargs: (_ for _ in ()).throw(
             AssertionError("AI must not run")
         ),
@@ -136,6 +163,196 @@ def test_expected_tailnet_is_passed_to_preflight(monkeypatch) -> None:
 
     assert result.exit_code == 0
     assert captured["expected_tailnet"] == "example-tailnet"
+
+
+def test_api_warning_is_rendered_without_constructing_an_agent(monkeypatch) -> None:
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: reachable_evaluation()
+    )
+    monkeypatch.setattr(
+        cli,
+        "create_api_client",
+        lambda *args, **kwargs: (
+            None,
+            ApiWarning(
+                "api_key_missing", "Set TAILSCALE_API_KEY to enable API evaluation."
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_configuration_agent",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("agent must not run without API evidence")
+        ),
+    )
+
+    result = runner.invoke(
+        cli.app,
+        ["can I access 100.64.0.10", "--json"],
+    )
+
+    assert result.exit_code == 0
+    assert '"configuration_assessment"' in result.stdout
+    assert '"api_key_missing"' in result.stdout
+
+
+def test_ai_without_available_api_does_not_construct_an_agent(monkeypatch) -> None:
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: reachable_evaluation()
+    )
+    monkeypatch.setattr(
+        cli,
+        "create_api_client",
+        lambda *args, **kwargs: (
+            None,
+            ApiWarning(
+                "api_key_missing", "Set TAILSCALE_API_KEY to enable API evaluation."
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_configuration_agent",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("agent must require available API evidence")
+        ),
+    )
+
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10", "--allow-ai"])
+
+    assert result.exit_code == 0
+    assert "api_key_missing" in result.stdout
+
+
+def test_failed_acl_evidence_automatically_retrieves_documentation(monkeypatch) -> None:
+    assessment = ConfigurationAssessment(
+        evidence=[
+            ApiEvidence("source_device", ("device_resolved",)),
+            ApiEvidence("target_device", ("device_resolved",)),
+            ApiEvidence("acl_policy", ("policy_document_available",)),
+        ]
+    )
+    captured: dict[str, object] = {}
+
+    class Investigator:
+        def __init__(self, *args):
+            pass
+
+        def initial_evidence(self):
+            return assessment
+
+    def retrieve(subject, **kwargs):
+        captured["subject"] = subject
+        captured.update(kwargs)
+        return AclRemediation(
+            sources=[SourceCitation("ACLs", "https://tailscale.com/kb/1018/acls", "")]
+        )
+
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: unreachable_evaluation()
+    )
+    monkeypatch.setattr(
+        cli, "create_api_client", lambda *args, **kwargs: (object(), None)
+    )
+    monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
+    monkeypatch.setattr(cli, "retrieve_acl_remediation", retrieve)
+
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443", "--json"])
+
+    assert result.exit_code == 1
+    assert captured["subject"] is assessment
+    assert '"remediation"' in result.stdout
+    assert "https://tailscale.com/kb/1018/acls" in result.stdout
+
+
+def test_established_connectivity_skips_tavily(monkeypatch) -> None:
+    class Investigator:
+        def __init__(self, *args):
+            pass
+
+        def initial_evidence(self):
+            return ConfigurationAssessment(
+                evidence=[
+                    ApiEvidence("source_device", ("device_resolved",)),
+                    ApiEvidence("target_device", ("device_resolved",)),
+                    ApiEvidence("acl_policy", ("policy_document_available",)),
+                ]
+            )
+
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: reachable_evaluation()
+    )
+    monkeypatch.setattr(
+        cli, "create_api_client", lambda *args, **kwargs: (object(), None)
+    )
+    monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
+    monkeypatch.setattr(
+        cli,
+        "retrieve_acl_remediation",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Tavily must not run for established connectivity")
+        ),
+    )
+
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443"])
+
+    assert result.exit_code == 0
+
+
+def test_json_renders_local_policy_fragment_without_changing_exit_status(
+    monkeypatch,
+) -> None:
+    assessment = ConfigurationAssessment(
+        policy_analysis=PolicyAnalysis(
+            "missing_allow",
+            ("no_supported_policy_allow_matches_requested_flow",),
+            "high",
+            ("Review required.",),
+            {
+                "src": ["person@example.test"],
+                "dst": ["tag:ssh-server"],
+                "ip": ["tcp:22"],
+            },
+        )
+    )
+
+    class Investigator:
+        def __init__(self, *args):
+            pass
+
+        def initial_evidence(self):
+            return assessment
+
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: unreachable_evaluation()
+    )
+    monkeypatch.setattr(
+        cli, "create_api_client", lambda *args, **kwargs: (object(), None)
+    )
+    monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
+    monkeypatch.setattr(cli, "retrieve_acl_remediation", lambda *args, **kwargs: None)
+
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443", "--json"])
+
+    assert result.exit_code == 1
+    assert '"policy_analysis"' in result.stdout
+    assert '"proposed_fragment"' in result.stdout
 
 
 def test_package_import_is_not_shadowed_by_the_script() -> None:

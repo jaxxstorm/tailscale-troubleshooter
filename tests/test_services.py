@@ -3,8 +3,16 @@
 import sys
 from types import SimpleNamespace
 
+from httpx import Request, Response
+from openai import AuthenticationError
+
 from tailscale_troubleshooter.connectivity import ProbeResult, ProbeStatus
-from tailscale_troubleshooter.services import DEFAULT_NEBIUS_MODEL, evaluate_evidence
+from tailscale_troubleshooter.services import (
+    DEFAULT_NEBIUS_MODEL,
+    DEFAULT_NEBIUS_TIMEOUT,
+    NEBIUS_API_BASE_URL,
+    evaluate_evidence,
+)
 
 
 def probe_results() -> list[ProbeResult]:
@@ -48,8 +56,9 @@ def test_evaluation_sends_only_sanitized_probe_evidence(monkeypatch) -> None:
     assert captured["kwargs"] == {
         "model": DEFAULT_NEBIUS_MODEL,
         "temperature": 0,
-        "timeout": 10.0,
+        "timeout": DEFAULT_NEBIUS_TIMEOUT,
         "max_retries": 0,
+        "base_url": NEBIUS_API_BASE_URL,
     }
     prompt = captured["messages"][1]["content"]
     assert "tailscale_ping" in prompt
@@ -67,6 +76,28 @@ def test_provider_failure_preserves_a_warning(monkeypatch) -> None:
 
     assert result.summary is None
     assert result.warning == "Nebius evaluation was unavailable."
+
+
+def test_authentication_failure_identifies_the_api_key(monkeypatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+
+    class FakeModel:
+        def invoke(self, messages):
+            raise AuthenticationError(
+                "rejected",
+                response=Response(401, request=Request("POST", "https://example.test")),
+                body=None,
+            )
+
+    result = evaluate_evidence(
+        probe_results(), model_factory=lambda **kwargs: FakeModel()
+    )
+
+    assert result.summary is None
+    assert (
+        result.warning
+        == "Nebius rejected NEBIUS_API_KEY. Verify the Token Factory API key."
+    )
 
 
 def test_evaluation_applies_model_and_timeout_overrides(monkeypatch) -> None:
@@ -94,6 +125,7 @@ def test_evaluation_applies_model_and_timeout_overrides(monkeypatch) -> None:
         "temperature": 0,
         "timeout": 4,
         "max_retries": 0,
+        "base_url": NEBIUS_API_BASE_URL,
     }
 
 

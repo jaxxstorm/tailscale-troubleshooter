@@ -30,6 +30,8 @@ dev = [
 testpaths = ["tests"]
 markers = [
   "nebius_integration: credential-gated Nebius Token Factory integration test",
+  "tailscale_api_integration: credential-gated, read-only Tailscale API integration test",
+  "tavily_integration: credential-gated Tavily documentation integration test",
 ]
 
 [tool.ruff]

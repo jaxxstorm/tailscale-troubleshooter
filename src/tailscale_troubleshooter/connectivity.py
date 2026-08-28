@@ -57,10 +57,21 @@ class TailscalePreflight:
     reason: str
     backend_state: str | None = None
     tailnet: str | None = None
+    source_device_id: str | None = None
+    source_addresses: tuple[str, ...] = ()
 
     @property
     def ready(self) -> bool:
         return self.state is TailscaleState.READY
+
+    def public_dict(self) -> dict[str, str | None]:
+        """Return local state that is safe to render outside the process."""
+        return {
+            "state": self.state,
+            "reason": self.reason,
+            "backend_state": self.backend_state,
+            "tailnet": self.tailnet,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -87,6 +98,8 @@ class ConnectivityEvaluation:
 
     def as_dict(self) -> dict[str, Any]:
         payload = asdict(self)
+        if self.preflight:
+            payload["preflight"] = self.preflight.public_dict()
         payload["verdict"] = self.verdict
         return payload
 
@@ -201,12 +214,15 @@ def check_tailscale_connection(
     if not isinstance(backend_state, str):
         return TailscalePreflight(TailscaleState.INDETERMINATE, "status_json_invalid")
     tailnet = _tailnet_name(status)
+    source_device_id, source_addresses = _source_device_hints(status)
     if backend_state != "Running":
         return TailscalePreflight(
             TailscaleState.INACTIVE,
             "local_client_not_connected",
             backend_state=backend_state,
             tailnet=tailnet,
+            source_device_id=source_device_id,
+            source_addresses=source_addresses,
         )
     if expected_tailnet and tailnet != expected_tailnet:
         reason = "tailnet_name_unavailable" if tailnet is None else "tailnet_mismatch"
@@ -215,12 +231,16 @@ def check_tailscale_connection(
             reason,
             backend_state=backend_state,
             tailnet=tailnet,
+            source_device_id=source_device_id,
+            source_addresses=source_addresses,
         )
     return TailscalePreflight(
         TailscaleState.READY,
         "connected",
         backend_state=backend_state,
         tailnet=tailnet,
+        source_device_id=source_device_id,
+        source_addresses=source_addresses,
     )
 
 
@@ -232,6 +252,19 @@ def _tailnet_name(status: object) -> str | None:
         return None
     name = current_tailnet.get("Name")
     return name if isinstance(name, str) and name else None
+
+
+def _source_device_hints(status: object) -> tuple[str | None, tuple[str, ...]]:
+    if not isinstance(status, dict) or not isinstance(status.get("Self"), dict):
+        return None, ()
+    self = status["Self"]
+    device_id = self.get("ID") if isinstance(self.get("ID"), str) else None
+    addresses = self.get("TailscaleIPs")
+    if not isinstance(addresses, list):
+        return device_id, ()
+    return device_id, tuple(
+        address for address in addresses if isinstance(address, str)
+    )
 
 
 def run_tailscale_ping(
@@ -335,7 +368,9 @@ def render_human(evaluation: ConnectivityEvaluation) -> str:
         lines.append(
             "We have determined that the requested connectivity was not established."
         )
-        lines.append("Root-cause diagnosis is not included in this command.")
+        lines.append(
+            "Local probes alone do not identify the cause; configuration evidence follows."
+        )
 
     if evaluation.ai_summary:
         lines.extend(("", "AI evidence summary:", evaluation.ai_summary))
@@ -373,4 +408,4 @@ def render_preflight_human(preflight: TailscalePreflight) -> str:
 
 def render_preflight_json(preflight: TailscalePreflight) -> str:
     """Render a machine-readable local-state verdict."""
-    return json.dumps(asdict(preflight), indent=2, sort_keys=True)
+    return json.dumps(preflight.public_dict(), indent=2, sort_keys=True)

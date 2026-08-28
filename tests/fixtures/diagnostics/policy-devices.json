@@ -1,0 +1,9 @@
+{
+  "source": {
+    "user": "person@example.test",
+    "tags": []
+  },
+  "target": {
+    "tags": ["tag:ssh-server"]
+  }
+}

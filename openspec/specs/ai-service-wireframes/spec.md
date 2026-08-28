@@ -1,71 +1,98 @@
 ## Purpose
 
-Define provider-free boundaries for later Tavily retrieval and Nebius Token
-Factory LangChain integration.
+Define bounded Tavily documentation retrieval and Nebius Token Factory
+integration for sanitized Tailscale configuration assessments.
 
 ## Requirements
 
-### Requirement: Future Tavily retrieval contract
-The application SHALL expose a typed, non-operational contract for future
-Tavily documentation and Tailscale-GitHub retrieval, including a typed result
-shape that preserves a source URL and source content.
+### Requirement: Tavily ACL documentation retrieval contract
+The application SHALL provide a typed Tavily adapter for bounded official
+Tailscale ACL and grants documentation retrieval. The adapter SHALL be
+constructed only after ready local/API evidence qualifies a non-established
+request and `TAVILY_API_KEY` is configured. It SHALL return typed source title,
+canonical URL, and bounded excerpt records without reading the key, constructing
+a client, or making a request before qualification.
 
 #### Scenario: Reference the retrieval contract without credentials
 - **WHEN** application code or a test imports and references the Tavily retrieval contract
 - **THEN** no API key SHALL be read, no Tavily client SHALL be constructed, and no network request SHALL occur
 
-### Requirement: Future Nebius LangChain model contract
-The application SHALL provide a Nebius Token Factory LangChain chat-model
-factory that is constructed only when the user supplies `--allow-ai`. The
-factory SHALL use `NEBIUS_API_KEY`, default to
-`meta-llama/Llama-3.3-70B-Instruct-fast`, and allow selection by `--model` or
-`NEBIUS_MODEL`. It SHALL apply the configurable `--ai-timeout`, with a
-10-second default and no provider retries. It SHALL report a missing key,
-timeout, or provider failure without preventing the local connectivity result
-from being rendered.
+#### Scenario: Qualifying evidence constructs the retrieval adapter
+- **WHEN** ready local/API evidence qualifies a non-established request and `TAVILY_API_KEY` is configured
+- **THEN** the system SHALL construct the Tavily adapter and retrieve only bounded official ACL or grants documentation
 
-#### Scenario: AI evaluation is enabled with credentials
-- **WHEN** a user supplies `--allow-ai` and `NEBIUS_API_KEY` is configured
-- **THEN** the system SHALL create the configured Nebius chat model after local probes complete
+### Requirement: Nebius LangChain model contract
+The application SHALL provide a Nebius Token Factory LangChain chat-model factory
+that is constructed only when the user supplies `--allow-ai`. The factory SHALL
+use `NEBIUS_API_KEY` with `https://api.tokenfactory.nebius.com/v1/`, default to
+`deepseek-ai/DeepSeek-V4-Flash`, allow `--model` or `NEBIUS_MODEL`, and apply a
+30-second `--ai-timeout` default with no provider retries. It SHALL report
+missing credentials, authentication failures, timeouts, or provider failure
+without preventing local results from being rendered.
 
-#### Scenario: AI evaluation is enabled without credentials
-- **WHEN** a user supplies `--allow-ai` and `NEBIUS_API_KEY` is not configured
-- **THEN** the system SHALL render the local result and an actionable AI configuration warning without making a provider request
+#### Scenario: Agent evaluation is enabled with credentials
+- **WHEN** a user supplies `--allow-ai` and required credentials
+- **THEN** the system SHALL construct the configured Nebius model after initial API evidence is available
 
-#### Scenario: AI evaluation exceeds its timeout
-- **WHEN** a Nebius request exceeds the configured AI timeout
-- **THEN** the system SHALL render the local result and an AI timeout warning without retrying the provider request
+#### Scenario: AI consent is absent
+- **WHEN** a user does not supply `--allow-ai`
+- **THEN** the system SHALL collect permitted local/API/Tavily evidence without constructing a Nebius model
 
-### Requirement: Inert integration boundary
+#### Scenario: Nebius rejects the API key
+- **WHEN** Nebius returns an authentication failure after AI evaluation is authorized
+- **THEN** the system SHALL preserve local and API evidence and render an actionable warning that identifies `NEBIUS_API_KEY` as rejected
+
+### Requirement: Provider activation boundary
 The connectivity command SHALL NOT load `.env`, import or construct a Nebius
-chat model, import or construct a Tavily client, or make an external request
-unless `--allow-ai` is supplied. Tavily retrieval SHALL remain non-operational.
+chat model, or make a provider request before ready local preflight. It SHALL
+load and use Tavily only after qualifying local/API evidence and a configured
+`TAVILY_API_KEY`; it SHALL load and use Nebius only when `--allow-ai` is
+supplied. Tavily GitHub retrieval SHALL remain non-operational.
+
+#### Scenario: Run without qualifying ACL evidence
+- **WHEN** a user runs a connectivity question without qualifying failed local/API ACL evidence
+- **THEN** the system SHALL not load Tavily configuration or contact Tavily
 
 #### Scenario: Run without AI consent
 - **WHEN** a user runs a connectivity question without `--allow-ai`
-- **THEN** the system SHALL execute only local probes and SHALL not load provider configuration or contact Nebius or Tavily
+- **THEN** the system SHALL not load provider configuration or contact Nebius, while it MAY retrieve permitted official ACL documentation
 
-### Requirement: Deferred external-data behavior
-Tavily retrieval SHALL remain deferred until a later change specifies redaction,
-explicit consent, official-documentation retrieval, Tailscale-org-only GitHub
-search, timeout behavior, and provider-failure fallbacks. Nebius evaluation
-SHALL follow the requirements in this specification.
+### Requirement: Stateful bounded configuration agent
+When API evidence is available and AI evaluation is authorized, the system SHALL
+run a bounded agent loop over allowlisted configuration tools. It SHALL retain
+prior sanitized tool results in later model inputs, enforce configured maximum
+turns and API calls, reject duplicate or invalid calls, and force a final
+structured conclusion when the investigation completes or reaches a limit.
 
-#### Scenario: Inspect the Tavily integration boundary
+#### Scenario: Agent requests follow-up evidence
+- **WHEN** the model requests an allowed follow-up configuration tool
+- **THEN** the system SHALL execute the tool, append its sanitized result to the same investigation context, and allow a later turn to use that evidence
+
+#### Scenario: Agent reaches an investigation limit
+- **WHEN** the configured turn or API-call limit is reached before a conclusion
+- **THEN** the system SHALL stop additional calls and render an inconclusive conclusion with accumulated evidence and unresolved checks
+
+### Requirement: Sanitized configuration conclusion
+The agent prompt and final output SHALL use only sanitized local/API evidence,
+validated official documentation metadata and excerpts, and policy outcome
+metadata. It SHALL exclude raw policy, device selectors, proposed policy
+fragments, target IPs, ports, secrets, and uncited sources. The final conclusion
+SHALL distinguish observations, candidate configuration causes, confidence,
+unresolved checks, and safe next steps; it SHALL not override the local verdict.
+
+#### Scenario: Agent returns a conclusion
+- **WHEN** the model returns its final configuration assessment
+- **THEN** the system SHALL render it separately from the local connectivity verdict with the supporting evidence sources
+
+#### Scenario: Policy fragment is available
+- **WHEN** local policy analysis produces a review-required fragment
+- **THEN** the system SHALL provide Nebius only the sanitized policy outcome and whether a fragment exists
+
+### Requirement: Deferred GitHub research
+Tavily GitHub retrieval SHALL remain deferred until a later change specifies
+version-aware bug investigation, Tailscale-org scoping, and source-correlation
+behavior.
+
+#### Scenario: Inspect the retrieval integration
 - **WHEN** a maintainer inspects the Tavily integration boundary
-- **THEN** it SHALL contain contracts or placeholders only and SHALL NOT include a concrete Tavily API call
-
-### Requirement: Sanitized Nebius evidence summary
-When AI evaluation is enabled, the system SHALL send Nebius only probe names,
-statuses, and sanitized reason categories. It SHALL not send target IPs, ports,
-raw command output, environment values, authentication material, or device
-identifiers. The rendered model text SHALL be labelled as an evidence summary
-and SHALL not override the local verdict or provide root-cause diagnosis.
-
-#### Scenario: Evaluate completed local probes
-- **WHEN** local probes complete and AI evaluation is enabled
-- **THEN** the system SHALL request a concise evidence summary and render it separately from the local connectivity verdict
-
-#### Scenario: Nebius evaluation fails
-- **WHEN** Nebius rejects, times out, or otherwise fails to evaluate the evidence
-- **THEN** the system SHALL render the local verdict with an AI warning and retain the local-result exit status
+- **THEN** it SHALL contain concrete bounded official-documentation retrieval and SHALL NOT include Tailscale GitHub retrieval

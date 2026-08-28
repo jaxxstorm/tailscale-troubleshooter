@@ -77,11 +77,32 @@ unreachable or indeterminate, and 2 for invalid input.
 - **WHEN** a user supplies `--json`
 - **THEN** the system SHALL emit the same target, port, probe statuses, and local verdict as a JSON document
 
-### Requirement: Diagnosis is deferred
-The system SHALL limit this change to recording probe evidence and SHALL NOT
+### Requirement: Evidence-backed configuration diagnosis
+The system SHALL limit local probes to recording probe evidence and SHALL NOT
 diagnose or recommend remediation for ACLs, DNS, routes, NAT, firewalls, DERP,
-exit nodes, or suspected product defects.
+exit nodes, or suspected product defects from local probes alone. After ready
+local/API evidence, it SHALL render non-mutating, confidence-labelled
+configuration evidence separately from the local verdict. When source and target
+devices resolve and supported local policy evaluation is available, it SHALL
+render policy analysis; when official ACL or grants documentation is retrieved,
+it SHALL render cited guidance as a candidate rather than a confirmed cause.
 
-#### Scenario: A probe fails
-- **WHEN** either local probe is not reachable
-- **THEN** the output SHALL describe the failed check and state that root-cause diagnosis is not included
+#### Scenario: A probe fails without configuration evidence
+- **WHEN** either local probe is not reachable and qualifying API evidence is unavailable
+- **THEN** the output SHALL describe the failed check and state that local probes alone do not identify the cause
+
+#### Scenario: Target device is absent from the active tailnet
+- **WHEN** a ready request is not established and API evidence cannot resolve the target address to a device in the active tailnet
+- **THEN** the output SHALL retain the local verdict and render a confidence-labelled target or tailnet candidate with unresolved checks, without suggesting an ACL change
+
+#### Scenario: A probe fails with a missing policy allow candidate
+- **WHEN** either local probe is not reachable and supported policy evaluation finds no matching ACL allow or direct grant
+- **THEN** the output SHALL retain the local verdict and render the review-required policy candidate rather than claiming a confirmed root cause
+
+#### Scenario: A probe fails with a matching policy allow
+- **WHEN** either local probe is not reachable and supported policy evaluation finds a matching ACL allow or direct grant
+- **THEN** the output SHALL retain the local verdict and direct further investigation to non-policy connectivity layers
+
+#### Scenario: A probe fails with cited ACL guidance
+- **WHEN** either local probe is not reachable and qualifying API/Tavily evidence provides official ACL or grants sources
+- **THEN** the output SHALL retain the local verdict and render the cited guidance as a candidate rather than a confirmed root cause

@@ -1,0 +1,268 @@
+"""Bounded retrieval of official Tailscale ACL documentation."""
+
+from __future__ import annotations
+
+import json
+import os
+from collections.abc import Callable
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit, urlunsplit
+from urllib.request import Request, urlopen
+
+from dotenv import load_dotenv
+
+from tailscale_troubleshooter.configuration import (
+    AclRemediation,
+    ConfigurationAssessment,
+    SourceCitation,
+    TavilyWarning,
+)
+
+TAVILY_SEARCH_URL = "https://api.tavily.com/search"
+DEFAULT_TAVILY_TIMEOUT = 10.0
+DEFAULT_TAVILY_MAX_RESULTS = 3
+MAX_TAVILY_LIMIT = 10
+MAX_EXCERPT_LENGTH = 500
+OFFICIAL_TAILSCALE_HOSTS = {"tailscale.com", "www.tailscale.com"}
+ACL_DOCUMENTATION_QUERY = "Tailscale ACL grants configuration documentation"
+
+Requester = Callable[[str, dict[str, str], dict[str, Any], float], Any]
+
+
+class TavilyError(RuntimeError):
+    """A sanitized Tavily failure category."""
+
+    def __init__(self, category: str) -> None:
+        super().__init__(category)
+        self.category = category
+
+
+class TavilyDocumentationClient:
+    """A narrow client that can only retrieve official ACL documentation."""
+
+    def __init__(
+        self,
+        api_key: str,
+        timeout: float,
+        max_results: int,
+        requester: Requester | None = None,
+    ) -> None:
+        if not 0 < timeout <= 30:
+            raise TavilyError("tavily_timeout_invalid")
+        if not 1 <= max_results <= MAX_TAVILY_LIMIT:
+            raise TavilyError("tavily_result_limit_invalid")
+        self._api_key = api_key
+        self._timeout = timeout
+        self._max_results = max_results
+        self._requester = requester or _default_requester
+
+    def search_acl_documentation(self) -> list[SourceCitation]:
+        payload = {
+            "query": ACL_DOCUMENTATION_QUERY,
+            "include_domains": sorted(OFFICIAL_TAILSCALE_HOSTS),
+            "max_results": self._max_results,
+            "search_depth": "basic",
+            "include_answer": False,
+            "include_raw_content": False,
+        }
+        response = self._requester(
+            TAVILY_SEARCH_URL,
+            {
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+            },
+            payload,
+            self._timeout,
+        )
+        if not isinstance(response, dict) or not isinstance(
+            response.get("results"), list
+        ):
+            raise TavilyError("tavily_response_invalid")
+        return [
+            source
+            for result in response["results"][: self._max_results]
+            if (source := _sanitize_source(result)) is not None
+        ]
+
+
+def retrieve_acl_remediation(
+    assessment: ConfigurationAssessment,
+    *,
+    timeout: float,
+    max_results: int,
+    requester: Requester | None = None,
+) -> AclRemediation | None:
+    """Retrieve cited guidance only for failed requests with ACL evidence."""
+    if not _has_acl_policy_evidence(assessment):
+        return None
+    remediation = _remediation_for_policy_analysis(assessment)
+    client, warning = create_tavily_client(
+        timeout=timeout, max_results=max_results, requester=requester
+    )
+    if warning:
+        remediation.warnings.append(warning)
+        return remediation
+    assert client is not None
+    try:
+        remediation.sources = client.search_acl_documentation()
+    except TavilyError as exc:
+        remediation.warnings.append(
+            TavilyWarning(
+                exc.category, "Tavily documentation retrieval was unavailable."
+            )
+        )
+        return remediation
+    except TimeoutError:
+        remediation.warnings.append(
+            TavilyWarning("tavily_timeout", "Tavily documentation retrieval timed out.")
+        )
+        return remediation
+    except Exception:  # noqa: BLE001 - injected/provider failures have no common base
+        remediation.warnings.append(
+            TavilyWarning(
+                "tavily_request_failed",
+                "Tavily documentation retrieval was unavailable.",
+            )
+        )
+        return remediation
+    if not remediation.sources:
+        remediation.warnings.append(
+            TavilyWarning(
+                "tavily_no_valid_sources",
+                "No validated official Tailscale documentation sources were returned.",
+            )
+        )
+    return remediation
+
+
+def _remediation_for_policy_analysis(
+    assessment: ConfigurationAssessment,
+) -> AclRemediation:
+    if (
+        assessment.policy_analysis
+        and assessment.policy_analysis.outcome == "missing_allow"
+    ):
+        return AclRemediation(
+            observations=(
+                "Local policy analysis found no matching supported ACL allow or direct grant.",
+            ),
+            candidate_guidance=(
+                "Review the proposed local policy addition above with a tailnet policy administrator.",
+            ),
+            confidence="high",
+            unresolved_checks=(
+                "This command does not apply or validate the proposed policy addition.",
+            ),
+        )
+    return AclRemediation(
+        observations=("ACL policy evidence is available for review.",),
+        candidate_guidance=(
+            (
+                "Review an ACL or grant that permits the requested source-to-target "
+                "direction and requested protocol or port."
+            ),
+        ),
+        unresolved_checks=(
+            "The collected evidence does not prove that an ACL or grant denied access.",
+        ),
+    )
+
+
+def create_tavily_client(
+    *,
+    timeout: float,
+    max_results: int,
+    requester: Requester | None = None,
+) -> tuple[TavilyDocumentationClient | None, TavilyWarning | None]:
+    """Load Tavily credentials only after caller has qualifying evidence."""
+    load_dotenv()
+    api_key = os.getenv("TAVILY_API_KEY")
+    if not api_key:
+        return None, TavilyWarning(
+            "tavily_key_missing",
+            "Set TAVILY_API_KEY to enable ACL documentation guidance.",
+        )
+    try:
+        return TavilyDocumentationClient(api_key, timeout, max_results, requester), None
+    except TavilyError as exc:
+        return None, TavilyWarning(exc.category, "Tavily configuration is invalid.")
+
+
+def remediation_context(remediation: AclRemediation | None) -> dict[str, Any] | None:
+    """Return only validated public source context for Nebius."""
+    if not remediation:
+        return None
+    return {
+        "sources": [
+            {"title": source.title, "url": source.url, "excerpt": source.excerpt}
+            for source in remediation.sources
+        ],
+        "observations": list(remediation.observations),
+        "warnings": [warning.category for warning in remediation.warnings],
+    }
+
+
+def _has_acl_policy_evidence(assessment: ConfigurationAssessment) -> bool:
+    if (
+        assessment.policy_analysis
+        and assessment.policy_analysis.outcome == "matching_allow"
+    ):
+        return False
+    required_evidence = {
+        "source_device": "device_resolved",
+        "target_device": "device_resolved",
+        "acl_policy": "policy_document_available",
+    }
+    return all(
+        any(
+            evidence.source == source and finding in evidence.findings
+            for evidence in assessment.evidence
+        )
+        for source, finding in required_evidence.items()
+    )
+
+
+def _sanitize_source(result: Any) -> SourceCitation | None:
+    if not isinstance(result, dict):
+        return None
+    title = result.get("title")
+    url = _canonical_official_url(result.get("url"))
+    content = result.get("content")
+    if not isinstance(title, str) or not title.strip() or not url:
+        return None
+    excerpt = content.strip()[:MAX_EXCERPT_LENGTH] if isinstance(content, str) else ""
+    return SourceCitation(title.strip()[:200], url, excerpt)
+
+
+def _canonical_official_url(value: Any) -> str | None:
+    if not isinstance(value, str):
+        return None
+    parsed = urlsplit(value)
+    if parsed.scheme != "https" or parsed.hostname not in OFFICIAL_TAILSCALE_HOSTS:
+        return None
+    return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+
+
+def _default_requester(
+    url: str, headers: dict[str, str], payload: dict[str, Any], timeout: float
+) -> Any:
+    request = Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        if exc.code in {401, 403}:
+            raise TavilyError("tavily_authorization_failed") from None
+        if exc.code == 429:
+            raise TavilyError("tavily_rate_limited") from None
+        raise TavilyError("tavily_request_failed") from None
+    except TimeoutError:
+        raise TavilyError("tavily_timeout") from None
+    except (URLError, ValueError, OSError):
+        raise TavilyError("tavily_request_failed") from None

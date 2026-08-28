@@ -1,5 +1,6 @@
 """Command-line entry point for the Tailscale troubleshooter."""
 
+import json
 from dataclasses import replace
 from typing import Annotated
 
@@ -7,6 +8,16 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 
+from tailscale_troubleshooter.configuration import (
+    DEFAULT_AGENT_MAX_TURNS,
+    DEFAULT_API_MAX_CALLS,
+    DEFAULT_API_TIMEOUT,
+    MAX_CONFIGURATION_LIMIT,
+    ConfigurationAssessment,
+    ConfigurationInvestigator,
+    create_api_client,
+    render_configuration_human,
+)
 from tailscale_troubleshooter.connectivity import (
     InputError,
     check_tailscale_connection,
@@ -17,15 +28,29 @@ from tailscale_troubleshooter.connectivity import (
     render_preflight_human,
     render_preflight_json,
 )
-from tailscale_troubleshooter.services import evaluate_evidence
+from tailscale_troubleshooter.services import (
+    DEFAULT_NEBIUS_TIMEOUT,
+    run_configuration_agent,
+)
+from tailscale_troubleshooter.tavily import (
+    DEFAULT_TAVILY_MAX_RESULTS,
+    DEFAULT_TAVILY_TIMEOUT,
+    MAX_TAVILY_LIMIT,
+    retrieve_acl_remediation,
+)
 
 AI_SETUP_HELP = (
     "Optional AI summary setup:\n"
     "  export NEBIUS_API_KEY='...'\n"
-    "  export NEBIUS_MODEL='meta-llama/Llama-3.3-70B-Instruct-fast'\n"
-    "Default model: meta-llama/Llama-3.3-70B-Instruct-fast.\n"
-    "Default AI timeout: 10 seconds.\n"
-    "You can put the same values in a .env file. They are read only with --allow-ai."
+    "  export NEBIUS_MODEL='deepseek-ai/DeepSeek-V4-Flash'\n"
+    "Default model: deepseek-ai/DeepSeek-V4-Flash.\n"
+    "Default AI timeout: 30 seconds.\n"
+    "Automatic API evaluation uses TAILSCALE_API_KEY after ready local preflight.\n"
+    "Automatic ACL documentation guidance uses TAVILY_API_KEY after qualifying evidence.\n"
+    "Local policy analysis can show a review-required ACL or grant fragment; it never\n"
+    "applies a policy change.\n"
+    "You can put the same values in a .env file. Tailscale settings are read after\n"
+    "ready preflight; Nebius settings are read only with --allow-ai."
 )
 
 app = typer.Typer(
@@ -61,17 +86,47 @@ def evaluate(
             help="Allow an optional Nebius evidence summary after local checks."
         ),
     ] = False,
+    api_timeout: Annotated[
+        float,
+        typer.Option(help="Tailscale API request timeout in seconds (maximum 30)."),
+    ] = DEFAULT_API_TIMEOUT,
+    api_max_calls: Annotated[
+        int,
+        typer.Option(help="Maximum read-only Tailscale API calls (maximum 10)."),
+    ] = DEFAULT_API_MAX_CALLS,
+    agent_max_turns: Annotated[
+        int,
+        typer.Option(help="Maximum Nebius configuration-agent turns (maximum 10)."),
+    ] = DEFAULT_AGENT_MAX_TURNS,
     model: Annotated[
         str | None, typer.Option(help="Nebius model override used with --allow-ai.")
     ] = None,
     ai_timeout: Annotated[
         float,
         typer.Option(help="Nebius request timeout in seconds (maximum 30)."),
-    ] = 10.0,
+    ] = DEFAULT_NEBIUS_TIMEOUT,
+    tavily_timeout: Annotated[
+        float,
+        typer.Option(help="Tavily request timeout in seconds (maximum 30)."),
+    ] = DEFAULT_TAVILY_TIMEOUT,
+    tavily_max_results: Annotated[
+        int,
+        typer.Option(help="Maximum official Tavily sources (maximum 10)."),
+    ] = DEFAULT_TAVILY_MAX_RESULTS,
 ) -> None:
     """Check local reachability for one target without diagnosing root cause."""
     try:
         request = parse_request(question, port=port, timeout=timeout)
+        if not 1 <= api_max_calls <= MAX_CONFIGURATION_LIMIT:
+            raise InputError("API call limit must be between 1 and 10")
+        if not 1 <= agent_max_turns <= MAX_CONFIGURATION_LIMIT:
+            raise InputError("agent turn limit must be between 1 and 10")
+        if not 0 < api_timeout <= 30:
+            raise InputError("API timeout must be greater than 0 and at most 30")
+        if not 0 < tavily_timeout <= 30:
+            raise InputError("Tavily timeout must be greater than 0 and at most 30")
+        if not 1 <= tavily_max_results <= MAX_TAVILY_LIMIT:
+            raise InputError("Tavily result limit must be between 1 and 10")
     except InputError as exc:
         raise typer.BadParameter(str(exc), param_hint="question") from None
 
@@ -88,20 +143,41 @@ def evaluate(
         raise typer.Exit(1)
 
     evaluation = replace(collect_connectivity(request), preflight=preflight)
-    if allow_ai:
-        model_evaluation = evaluate_evidence(
-            [evaluation.tailscale_ping, evaluation.tcp], model=model, timeout=ai_timeout
+    assessment: ConfigurationAssessment | None = None
+    client, warning = create_api_client(preflight, timeout=api_timeout)
+    assessment = ConfigurationAssessment()
+    if warning:
+        assessment.warnings.append(warning)
+    elif client:
+        investigator = ConfigurationInvestigator(
+            client, preflight, request, api_max_calls
         )
-        evaluation = replace(
-            evaluation,
-            ai_summary=model_evaluation.summary,
-            ai_warning=model_evaluation.warning,
-        )
+        assessment = investigator.initial_evidence()
+        if evaluation.exit_code:
+            assessment.remediation = retrieve_acl_remediation(
+                assessment,
+                timeout=tavily_timeout,
+                max_results=tavily_max_results,
+            )
+        if allow_ai:
+            assessment = run_configuration_agent(
+                investigator,
+                assessment,
+                model=model,
+                timeout=ai_timeout,
+                max_turns=agent_max_turns,
+            )
 
     if json_output:
-        console.print(render_json(evaluation), markup=False)
+        payload = json.loads(render_json(evaluation))
+        if assessment:
+            payload["configuration_assessment"] = assessment.public_dict()
+        console.print(json.dumps(payload, indent=2, sort_keys=True), markup=False)
     else:
-        console.print(Panel.fit(render_human(evaluation), title="Connectivity result"))
+        output = render_human(evaluation)
+        if assessment:
+            output = f"{output}\n\n{render_configuration_human(assessment)}"
+        console.print(Panel.fit(output, title="Connectivity result"))
     raise typer.Exit(evaluation.exit_code)
 
 

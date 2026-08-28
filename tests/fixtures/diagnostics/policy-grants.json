@@ -1,0 +1,9 @@
+{
+  "grants": [
+    {
+      "src": ["autogroup:member"],
+      "dst": ["tag:ssh-server"],
+      "ip": ["tcp:443"]
+    }
+  ]
+}

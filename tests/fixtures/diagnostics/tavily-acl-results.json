@@ -1,0 +1,14 @@
+{
+  "results": [
+    {
+      "title": "Tailscale access control lists",
+      "url": "https://tailscale.com/kb/1018/acls",
+      "content": "Use access control lists to define who can connect to which services."
+    },
+    {
+      "title": "Untrusted result",
+      "url": "https://example.test/acls",
+      "content": "This source must not be rendered."
+    }
+  ]
+}

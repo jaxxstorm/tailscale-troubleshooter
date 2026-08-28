@@ -9,6 +9,7 @@ from tailscale_troubleshooter.connectivity import (
     ConnectivityRequest,
     InputError,
     ProbeStatus,
+    TailscalePreflight,
     TailscaleState,
     check_tailscale_connection,
     collect_connectivity,
@@ -98,6 +99,21 @@ def test_preflight_accepts_a_running_tailnet_and_expected_name() -> None:
     assert result.state is TailscaleState.READY
     assert result.tailnet == "example-tailnet"
     assert captured["command"] == ["tailscale", "status", "--json"]
+
+
+def test_preflight_public_output_redacts_source_device_hints() -> None:
+    preflight = TailscalePreflight(
+        TailscaleState.READY,
+        "connected",
+        tailnet="example-tailnet",
+        source_device_id="source-id",
+        source_addresses=("100.64.0.1",),
+    )
+
+    public = preflight.public_dict()
+
+    assert "source_device_id" not in public
+    assert "source_addresses" not in public
 
 
 @pytest.mark.parametrize(

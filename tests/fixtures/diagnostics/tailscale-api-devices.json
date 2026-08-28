@@ -1,0 +1,18 @@
+{
+  "devices": [
+    {
+      "id": "source-id",
+      "addresses": ["100.64.0.1"],
+      "authorized": true,
+      "postureAttributes": ["posture:client:stable"],
+      "hostname": "source-device"
+    },
+    {
+      "id": "target-id",
+      "addresses": ["100.64.0.10"],
+      "authorized": true,
+      "postureAttributes": [],
+      "hostname": "target-device"
+    }
+  ]
+}

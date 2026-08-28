@@ -1,0 +1,4 @@
+{
+  "acls": [{"action": "accept"}],
+  "postures": [{"posture:client:stable": ["node:os == 'linux'"]}]
+}
