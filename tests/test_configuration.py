@@ -8,7 +8,7 @@ import pytest
 from httpx import Request, Response
 from openai import AuthenticationError
 
-from tailscale_troubleshooter import configuration
+from tailscale_troubleshooter import configuration, services
 from tailscale_troubleshooter.configuration import (
     AclRemediation,
     ConfigurationAssessment,
@@ -21,11 +21,14 @@ from tailscale_troubleshooter.configuration import (
 )
 from tailscale_troubleshooter.connectivity import (
     ConnectivityRequest,
+    ProbeResult,
+    ProbeStatus,
     TailscalePreflight,
     TailscaleState,
 )
 from tailscale_troubleshooter.debug import ProviderCache, TraceCollector
 from tailscale_troubleshooter.policy import PolicyAnalysis
+from tailscale_troubleshooter.provider_context import build_provider_context
 from tailscale_troubleshooter.services import run_configuration_agent
 from tailscale_troubleshooter.streaming import AssessmentReporter
 
@@ -261,6 +264,111 @@ def test_agent_retains_tool_evidence_and_returns_conclusion(monkeypatch) -> None
     )
 
 
+def test_agent_receives_safe_local_probe_context(monkeypatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+    captured: dict[str, object] = {}
+
+    class FinalModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            captured["messages"] = messages
+            return type(
+                "Response",
+                (),
+                {
+                    "content": json.dumps(
+                        {
+                            "observations": ["Peer key state was observed."],
+                            "candidate_causes": ["Peer authorization needs review."],
+                            "confidence": "high",
+                            "unresolved_checks": [],
+                            "next_steps": ["Refresh the peer key."],
+                        }
+                    ),
+                    "tool_calls": [],
+                },
+            )()
+
+    run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: FinalModel(),
+        probes=[
+            ProbeResult(
+                "tailscale_ping", ProbeStatus.UNREACHABLE, "peer_node_key_expired"
+            )
+        ],
+    )
+
+    context = captured["messages"][1]["content"]
+    assert "peer_node_key_expired" in context
+    assert "100.64" not in context
+
+
+def test_agent_retrieves_only_validated_official_guidance(monkeypatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+    captured: dict[str, object] = {}
+
+    class GuidanceModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            if not captured:
+                captured["first"] = True
+                return type(
+                    "Response",
+                    (),
+                    {
+                        "content": "",
+                        "tool_calls": [
+                            {
+                                "id": "1",
+                                "name": "official_guidance",
+                                "args": {"topic": "host_firewall"},
+                            }
+                        ],
+                    },
+                )()
+            return type(
+                "Response",
+                (),
+                {
+                    "content": json.dumps(
+                        {
+                            "observations": ["Policy permits the requested flow."],
+                            "candidate_causes": [
+                                "A host firewall may block the service."
+                            ],
+                            "confidence": "medium",
+                            "unresolved_checks": [],
+                            "next_steps": ["Review the host firewall."],
+                        }
+                    ),
+                    "tool_calls": [],
+                },
+            )()
+
+    monkeypatch.setattr(
+        services,
+        "retrieve_official_guidance",
+        lambda topic, **kwargs: (
+            [SourceCitation("Firewall", "https://tailscale.com/kb/firewall", "")],
+            None,
+        ),
+    )
+    result = run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: GuidanceModel(),
+    )
+
+    assert result.remediation.sources[0].title == "Firewall"
+    assert any(item.source == "official_guidance" for item in result.evidence)
+
+
 def test_agent_reuses_only_first_turn_valid_final_response(
     monkeypatch, tmp_path
 ) -> None:
@@ -305,6 +413,60 @@ def test_agent_reuses_only_first_turn_valid_final_response(
     assert calls == 1
     assert first.conclusion == second.conclusion
     assert any(event["cache_state"] == "hit" for event in trace.public_events())
+
+
+def test_agent_cache_is_scoped_to_the_full_provider_context(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+    response = json.dumps(
+        {
+            "observations": [],
+            "candidate_causes": [],
+            "confidence": "low",
+            "unresolved_checks": [],
+            "next_steps": [],
+        }
+    )
+    calls = 0
+
+    class FinalModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            nonlocal calls
+            calls += 1
+            return type("Response", (), {"content": response, "tool_calls": []})()
+
+    def provider_context(port: int):
+        return build_provider_context(
+            ConnectivityRequest("100.64.0.10", port, 5),
+            [],
+            ConfigurationAssessment(),
+            {"tailnet_policy": {"grants": [{"ip": [f"tcp:{port}"]}]}},
+        )
+
+    cache = ProviderCache(tmp_path)
+    run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: FinalModel(),
+        cache=cache,
+        diagnostic_context=provider_context(80),
+    )
+    trace = TraceCollector()
+    run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: FinalModel(),
+        cache=cache,
+        trace=trace,
+        diagnostic_context=provider_context(443),
+    )
+
+    assert calls == 2
+    assert not any(event["cache_state"] == "hit" for event in trace.public_events())
 
 
 def test_agent_streams_sanitized_final_text_after_a_tool_turn(monkeypatch) -> None:
@@ -606,6 +768,43 @@ def test_agent_receives_policy_outcome_without_fragment_or_selectors(
     assert "missing_allow" in context
     assert "person@example.test" not in context
     assert "tag:ssh-server" not in context
+
+
+def test_agent_receives_the_full_redacted_policy_context(monkeypatch) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+    captured: dict[str, object] = {}
+
+    class FakeModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            captured["messages"] = messages
+            return type("Response", (), {"content": "{}", "tool_calls": []})()
+
+    assessment = ConfigurationAssessment()
+    context = build_provider_context(
+        ConnectivityRequest("100.64.0.10", 80, 5),
+        [],
+        assessment,
+        {
+            "tailnet_policy": {
+                "grants": [{"src": ["tag:web"], "ip": ["tcp:80"]}],
+                "nodeKey": "nodekey:private",
+            }
+        },
+    )
+    run_configuration_agent(
+        investigator(),
+        assessment,
+        model_factory=lambda **kwargs: FakeModel(),
+        diagnostic_context=context,
+    )
+
+    prompt = captured["messages"][1]["content"]
+    assert '"grants"' in prompt
+    assert "tag:web" in prompt
+    assert "nodekey:private" not in prompt
 
 
 def test_human_output_labels_a_direct_grant_as_review_required() -> None:

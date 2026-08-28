@@ -9,11 +9,14 @@ A local CLI foundation for diagnosing connectivity between Tailscale devices.
 
 ## Connectivity Check
 
-Ask a question containing one IP address. Add a port explicitly when you want a
-TCP check:
+Ask a question containing one Tailscale IP address, short device name, or exact
+MagicDNS fully qualified device name. Add a port explicitly when you want a TCP
+check:
 
 ```console
 uv run tailscale-troubleshooter "why can't I access 100.64.0.10 on port 8080"
+uv run tailscale-troubleshooter "can I reach kratos on port 8080"
+uv run tailscale-troubleshooter "can I reach kratos.example-tailnet.ts.net on port 8080"
 uv run run_troubleshooter.py "can I access https://100.64.0.10"
 ```
 
@@ -21,10 +24,31 @@ The CLI runs one read-only `tailscale ping` and, when a port is supplied, one
 TCP socket check. Before either probe, it verifies that the local Tailscale
 daemon is connected. It reports whether those checks established connectivity;
 it does not diagnose the cause of a failure or change Tailscale configuration.
+Device names resolve only from the local `tailscale status --json` snapshot. The
+CLI does not use system or public DNS, and an unknown or ambiguous device name
+runs no target probe or provider request.
 
 Use `--help` for all options, including `--port`, `--timeout`, and `--json`.
 Use `--tailnet <name>` to require a specific local tailnet before
 the target probes run.
+
+## Reading Results
+
+Normal human output starts with a plain-language answer to the requested
+connection, then explains only the supported evidence that may matter. When the
+local policy evaluator finds no supported rule for the requested flow, it calls
+that a likely policy issue, not a confirmed root cause. Any displayed ACL or
+grant fragment is a **review-required, non-applied** suggestion for a tailnet
+policy administrator.
+
+Use `--debug` for the technical probe, configuration, provider-trace, and cache
+details. `--json` retains the machine-readable result schema.
+
+The diagnosis weighs the local Tailscale and TCP checks alongside target identity,
+peer authorization or node-key state, policy, routes, and host service/firewall
+evidence. A failed ACL subset check is only one candidate: it is not presented
+as the cause when the local probe or device evidence points more directly to a
+peer key, authorization, or missing-device problem.
 
 ## Provider Debug Tracing
 
@@ -81,12 +105,13 @@ local Tailscale preflight is not ready.
 
 ## ACL Documentation Guidance
 
-When a request is not established and read-only API evidence includes an ACL
-policy, the CLI automatically retrieves up to three official Tailscale ACL and
-grants documentation sources if `TAVILY_API_KEY` is configured. It sends Tavily
-only a fixed documentation query, never target addresses, device names, raw ACL
-policy, command output, or credentials. The resulting citations and candidate
-guidance do not prove an ACL denial or change tailnet configuration.
+When bounded configuration assessment needs documentation, the configured model
+can select one fixed official Tailscale topic: peer authorization/node keys,
+ACLs and grants, routing, or host firewall/service guidance. If `TAVILY_API_KEY`
+is configured, the CLI retrieves up to three official sources for that topic. It
+sends Tavily only a fixed documentation query, never target addresses, device
+names, raw ACL policy, command output, or credentials. Citations support a
+candidate diagnosis; they do not prove a cause or change tailnet configuration.
 
 ```console
 export TAVILY_API_KEY="..."

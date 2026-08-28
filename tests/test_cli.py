@@ -11,11 +11,9 @@ from typer.testing import CliRunner
 
 from tailscale_troubleshooter import cli
 from tailscale_troubleshooter.configuration import (
-    AclRemediation,
     ApiEvidence,
     ApiWarning,
     ConfigurationAssessment,
-    SourceCitation,
 )
 from tailscale_troubleshooter.connectivity import (
     ConnectivityEvaluation,
@@ -24,6 +22,7 @@ from tailscale_troubleshooter.connectivity import (
     ProbeStatus,
     TailscalePreflight,
     TailscaleState,
+    _StatusDevice,
 )
 from tailscale_troubleshooter.policy import PolicyAnalysis
 
@@ -54,6 +53,20 @@ def ready_preflight() -> TailscalePreflight:
         "connected",
         backend_state="Running",
         tailnet="example-tailnet",
+    )
+
+
+def ready_name_preflight() -> TailscalePreflight:
+    return TailscalePreflight(
+        TailscaleState.READY,
+        "connected",
+        backend_state="Running",
+        tailnet="example-tailnet",
+        status_devices=(
+            _StatusDevice(
+                "kratos", "kratos.example-tailnet.ts.net.", ("100.90.122.48",)
+            ),
+        ),
     )
 
 
@@ -99,8 +112,100 @@ def test_question_renders_local_verdict(monkeypatch) -> None:
     result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443"])
 
     assert result.exit_code == 0
+    assert "You asked whether you could reach" in result.stdout
     assert "connectivity exists" in result.stdout
     assert "100.64.0.10" in result.stdout
+
+
+def test_device_name_uses_resolved_ip_for_probes_and_configuration(monkeypatch) -> None:
+    captured: dict[str, object] = {}
+
+    def collect(request):
+        captured["probe_target"] = request.target
+        return ConnectivityEvaluation(
+            request=request,
+            tailscale_ping=ProbeResult(
+                "tailscale_ping", ProbeStatus.REACHABLE, "success"
+            ),
+            tcp=ProbeResult("tcp", ProbeStatus.REACHABLE, "success"),
+        )
+
+    class Investigator:
+        def __init__(self, client, preflight, request, max_calls):
+            captured["configuration_target"] = request.target
+
+        @staticmethod
+        def initial_evidence():
+            return ConfigurationAssessment()
+
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_name_preflight()
+    )
+    monkeypatch.setattr(cli, "collect_connectivity", collect)
+    monkeypatch.setattr(
+        cli, "create_api_client", lambda *args, **kwargs: (object(), None)
+    )
+    monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
+
+    result = runner.invoke(cli.app, ["can I reach kratos on port 80", "--json"])
+
+    payload = json.loads(result.stdout)
+    assert result.exit_code == 0
+    assert captured == {
+        "probe_target": "100.90.122.48",
+        "configuration_target": "100.90.122.48",
+    }
+    assert payload["requested_target"] == "kratos"
+    assert payload["resolved_target"] == "100.90.122.48"
+
+
+def test_unresolved_device_name_skips_probes_api_and_providers(monkeypatch) -> None:
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("target-specific work must not run")
+
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(cli, "collect_connectivity", fail_if_called)
+    monkeypatch.setattr(cli, "create_api_client", fail_if_called)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", fail_if_called)
+    monkeypatch.setattr(cli, "run_configuration_agent", fail_if_called)
+
+    result = runner.invoke(cli.app, ["can I reach kratos on port 80", "--json"])
+
+    payload = json.loads(result.stdout)
+    assert result.exit_code == 1
+    assert payload["requested_target"] == "kratos"
+    assert payload["resolved_target"] is None
+    assert payload["resolution_reason"] == "device_name_not_found"
+
+
+def test_ambiguous_device_name_skips_probes_api_and_providers(monkeypatch) -> None:
+    ambiguous = TailscalePreflight(
+        TailscaleState.READY,
+        "connected",
+        status_devices=(
+            _StatusDevice("kratos", None, ("100.90.122.48",)),
+            _StatusDevice("Kratos", None, ("100.90.122.49",)),
+        ),
+    )
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("target-specific work must not run")
+
+    monkeypatch.setattr(cli, "check_tailscale_connection", lambda **kwargs: ambiguous)
+    monkeypatch.setattr(cli, "collect_connectivity", fail_if_called)
+    monkeypatch.setattr(cli, "create_api_client", fail_if_called)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", fail_if_called)
+    monkeypatch.setattr(cli, "run_configuration_agent", fail_if_called)
+
+    result = runner.invoke(cli.app, ["can I reach kratos", "--json"])
+
+    payload = json.loads(result.stdout)
+    assert result.exit_code == 1
+    assert payload["resolved_target"] is None
+    assert payload["resolution_reason"] == "device_name_ambiguous"
 
 
 def test_json_output_uses_same_local_verdict(monkeypatch) -> None:
@@ -136,18 +241,7 @@ def test_debug_json_is_opt_in_and_omits_sensitive_provider_values(monkeypatch) -
         def initial_evidence():
             return ConfigurationAssessment()
 
-    def retrieve(*args, **kwargs):
-        kwargs["trace"].record(
-            "tavily",
-            "completed",
-            detail={
-                "response": "Bearer secret-value tag:production 100.64.0.10",
-                "raw_policy": {"src": ["tag:production"]},
-            },
-        )
-
     monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
-    monkeypatch.setattr(cli, "retrieve_acl_remediation", retrieve)
     monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
     monkeypatch.setattr(
         cli, "collect_connectivity", lambda request: unreachable_evaluation()
@@ -178,6 +272,8 @@ def test_debug_human_trace_is_written_to_stderr(monkeypatch) -> None:
     result = runner.invoke(cli.app, ["can I access 100.64.0.10", "--debug"])
 
     assert result.exit_code == 0
+    assert "The user asked to connect to device" in result.stdout
+    assert "You asked whether you could reach" not in result.stdout
     assert "Debug trace:" in result.stderr
 
 
@@ -189,13 +285,6 @@ def test_debug_does_not_bypass_required_api_evidence(monkeypatch) -> None:
         cli, "collect_connectivity", lambda request: reachable_evaluation()
     )
     monkeypatch.setattr(cli, "create_api_client", lambda *args, **kwargs: (None, None))
-    monkeypatch.setattr(
-        cli,
-        "retrieve_acl_remediation",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("Tavily must not run")
-        ),
-    )
     monkeypatch.setattr(
         cli,
         "run_configuration_agent",
@@ -411,10 +500,12 @@ def test_ai_without_available_api_does_not_construct_an_agent(monkeypatch) -> No
     result = runner.invoke(cli.app, ["can I access 100.64.0.10"])
 
     assert result.exit_code == 0
-    assert "api_key_missing" in result.stdout
+    assert "Optional tailnet configuration was not reviewed" in result.stdout
 
 
-def test_failed_acl_evidence_automatically_retrieves_documentation(monkeypatch) -> None:
+def test_failed_acl_evidence_waits_for_agent_selected_documentation(
+    monkeypatch,
+) -> None:
     assessment = ConfigurationAssessment(
         evidence=[
             ApiEvidence("source_device", ("device_resolved",)),
@@ -422,7 +513,6 @@ def test_failed_acl_evidence_automatically_retrieves_documentation(monkeypatch) 
             ApiEvidence("acl_policy", ("policy_document_available",)),
         ]
     )
-    captured: dict[str, object] = {}
 
     class Investigator:
         def __init__(self, *args):
@@ -430,13 +520,6 @@ def test_failed_acl_evidence_automatically_retrieves_documentation(monkeypatch) 
 
         def initial_evidence(self):
             return assessment
-
-    def retrieve(subject, **kwargs):
-        captured["subject"] = subject
-        captured.update(kwargs)
-        return AclRemediation(
-            sources=[SourceCitation("ACLs", "https://tailscale.com/kb/1018/acls", "")]
-        )
 
     monkeypatch.setattr(
         cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
@@ -448,15 +531,12 @@ def test_failed_acl_evidence_automatically_retrieves_documentation(monkeypatch) 
         cli, "create_api_client", lambda *args, **kwargs: (object(), None)
     )
     monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
-    monkeypatch.setattr(cli, "retrieve_acl_remediation", retrieve)
     monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
 
     result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443", "--json"])
 
     assert result.exit_code == 1
-    assert captured["subject"] is assessment
-    assert '"remediation"' in result.stdout
-    assert "https://tailscale.com/kb/1018/acls" in result.stdout
+    assert '"remediation": null' in result.stdout
 
 
 def test_established_connectivity_skips_tavily(monkeypatch) -> None:
@@ -484,13 +564,6 @@ def test_established_connectivity_skips_tavily(monkeypatch) -> None:
     )
     monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
     monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
-    monkeypatch.setattr(
-        cli,
-        "retrieve_acl_remediation",
-        lambda *args, **kwargs: (_ for _ in ()).throw(
-            AssertionError("Tavily must not run for established connectivity")
-        ),
-    )
 
     result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443"])
 
@@ -531,7 +604,6 @@ def test_json_renders_local_policy_fragment_without_changing_exit_status(
         cli, "create_api_client", lambda *args, **kwargs: (object(), None)
     )
     monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
-    monkeypatch.setattr(cli, "retrieve_acl_remediation", lambda *args, **kwargs: None)
     monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
 
     result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443", "--json"])

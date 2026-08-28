@@ -1,4 +1,4 @@
-"""Bounded retrieval of official Tailscale ACL documentation."""
+"""Bounded retrieval of fixed-topic official Tailscale documentation."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import json
 import os
 import time
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
 from urllib.request import Request, urlopen
@@ -24,6 +24,7 @@ from tailscale_troubleshooter.debug import (
     TraceCollector,
     sanitize_response,
 )
+from tailscale_troubleshooter.provider_context import ProviderDiagnosticContext
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 DEFAULT_TAVILY_TIMEOUT = 10.0
@@ -32,6 +33,15 @@ MAX_TAVILY_LIMIT = 10
 MAX_EXCERPT_LENGTH = 500
 OFFICIAL_TAILSCALE_HOSTS = {"tailscale.com", "www.tailscale.com"}
 ACL_DOCUMENTATION_QUERY = "Tailscale ACL grants configuration documentation"
+DocumentationTopic = Literal[
+    "peer_authorization", "acl_grants", "routing", "host_firewall"
+]
+DOCUMENTATION_QUERIES: dict[DocumentationTopic, str] = {
+    "peer_authorization": "Tailscale node key authorization documentation",
+    "acl_grants": ACL_DOCUMENTATION_QUERY,
+    "routing": "Tailscale subnet route connectivity troubleshooting documentation",
+    "host_firewall": "Tailscale host firewall service connectivity documentation",
+}
 
 Requester = Callable[[str, dict[str, str], dict[str, Any], float], Any]
 
@@ -64,8 +74,15 @@ class TavilyDocumentationClient:
         self._requester = requester or _default_requester
 
     def search_acl_documentation(self) -> list[SourceCitation]:
+        return self.search_documentation("acl_grants")
+
+    def search_documentation(
+        self, topic: DocumentationTopic, diagnostic_context: str | None = None
+    ) -> list[SourceCitation]:
         payload = {
-            "query": ACL_DOCUMENTATION_QUERY,
+            "query": _contextual_query(
+                DOCUMENTATION_QUERIES[topic], diagnostic_context
+            ),
             "include_domains": sorted(OFFICIAL_TAILSCALE_HOSTS),
             "max_results": self._max_results,
             "search_depth": "basic",
@@ -90,6 +107,48 @@ class TavilyDocumentationClient:
             for result in response["results"][: self._max_results]
             if (source := _sanitize_source(result)) is not None
         ]
+
+
+def retrieve_official_guidance(
+    topic: object,
+    *,
+    timeout: float,
+    max_results: int,
+    requester: Requester | None = None,
+    diagnostic_context: ProviderDiagnosticContext | None = None,
+) -> tuple[list[SourceCitation], TavilyWarning | None]:
+    """Retrieve one fixed documentation topic without accepting a free-form query."""
+    if topic not in DOCUMENTATION_QUERIES:
+        return [], TavilyWarning(
+            "guidance_topic_rejected",
+            "The requested documentation topic is unsupported.",
+        )
+    client, warning = create_tavily_client(
+        timeout=timeout, max_results=max_results, requester=requester
+    )
+    if warning:
+        return [], warning
+    assert client is not None
+    try:
+        return (
+            client.search_documentation(
+                topic,
+                diagnostic_context.serialized if diagnostic_context else None,
+            ),
+            None,
+        )
+    except TavilyError as exc:
+        return [], TavilyWarning(
+            exc.category, "Official documentation retrieval was unavailable."
+        )
+    except TimeoutError:
+        return [], TavilyWarning(
+            "tavily_timeout", "Official documentation retrieval timed out."
+        )
+    except Exception:  # noqa: BLE001 - provider failures have no common base
+        return [], TavilyWarning(
+            "tavily_request_failed", "Official documentation retrieval was unavailable."
+        )
 
 
 def retrieve_acl_remediation(
@@ -259,6 +318,12 @@ def _cached_sources(value: dict[str, Any], max_results: int) -> list[SourceCitat
 
 def _elapsed_ms(started: float) -> int:
     return round((time.monotonic() - started) * 1000)
+
+
+def _contextual_query(topic: str, diagnostic_context: str | None) -> str:
+    if not diagnostic_context:
+        return topic
+    return f"{topic}\n\nDiagnostic context:\n{diagnostic_context}"
 
 
 def _source_debug_detail(sources: list[SourceCitation]) -> dict[str, Any]:

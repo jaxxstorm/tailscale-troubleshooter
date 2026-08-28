@@ -78,8 +78,127 @@ def test_matching_acl_respects_the_requested_port() -> None:
     )
 
 
+def test_explicit_empty_acl_policy_suggests_same_user_access() -> None:
+    same_user = "mail@lbrlabs.com"
+
+    analysis = evaluate_policy(
+        {"acls": []},
+        {"user": same_user, "tags": []},
+        {"user": same_user, "tags": []},
+        request(80),
+    )
+
+    assert analysis.outcome == "missing_allow"
+    assert analysis.proposed_fragment == {
+        "action": "accept",
+        "src": [same_user],
+        "dst": ["autogroup:self:80"],
+    }
+
+
+def test_explicit_empty_acl_policy_checks_a_matching_grant() -> None:
+    analysis = evaluate_policy(
+        {
+            "acls": [],
+            "grants": [
+                {
+                    "src": ["autogroup:member"],
+                    "dst": ["tag:ssh-server"],
+                    "ip": ["tcp:80"],
+                }
+            ],
+        },
+        source(),
+        target(),
+        request(80),
+    )
+
+    assert analysis.outcome == "matching_allow"
+    assert analysis.proposed_fragment is None
+
+
+def test_nonmatching_grant_suggests_a_port_limited_grant() -> None:
+    analysis = evaluate_policy(
+        {
+            "acls": [],
+            "grants": [
+                {
+                    "src": ["autogroup:member"],
+                    "dst": ["tag:ssh-server"],
+                    "ip": ["tcp:443"],
+                }
+            ],
+        },
+        source(),
+        target(),
+        request(80),
+    )
+
+    assert analysis.outcome == "missing_allow"
+    assert analysis.proposed_fragment == {
+        "src": ["person@example.test"],
+        "dst": ["tag:ssh-server"],
+        "ip": ["tcp:80"],
+    }
+
+
+def test_policy_without_an_acl_section_uses_tailscales_default_allow_all() -> None:
+    analysis = evaluate_policy({}, source(), target(), request())
+
+    assert analysis.outcome == "matching_allow"
+    assert analysis.proposed_fragment is None
+
+
+def test_single_source_tag_is_preferred_over_its_owner_for_a_fragment() -> None:
+    tagged_source = {"user": "person@example.test", "tags": ["tag:one"]}
+
+    analysis = evaluate_policy(
+        {
+            "acls": [
+                {
+                    "action": "accept",
+                    "src": ["tag:one"],
+                    "dst": ["tag:ssh-server:443"],
+                }
+            ]
+        },
+        tagged_source,
+        target(),
+        request(),
+    )
+
+    assert analysis.outcome == "missing_allow"
+    assert analysis.proposed_fragment == {
+        "action": "accept",
+        "src": ["tag:one"],
+        "dst": ["tag:ssh-server:22"],
+    }
+
+
+def test_tagged_source_can_match_an_owner_based_existing_allow() -> None:
+    tagged_source = {"user": "person@example.test", "tags": ["tag:one"]}
+
+    analysis = evaluate_policy(
+        {
+            "acls": [
+                {
+                    "action": "accept",
+                    "src": ["person@example.test"],
+                    "dst": ["tag:ssh-server:22"],
+                }
+            ]
+        },
+        tagged_source,
+        target(),
+        request(),
+    )
+
+    assert analysis.outcome == "matching_allow"
+    assert analysis.proposed_fragment is None
+
+
 def test_ambiguous_or_unsupported_policy_is_indeterminate() -> None:
-    ambiguous_source = {"user": "person@example.test", "tags": ["tag:one"]}
+    ambiguous_source = {"tags": ["tag:one", "tag:two"]}
     assert (
         evaluate_policy({"acls": []}, ambiguous_source, target(), request()).outcome
         == "indeterminate"

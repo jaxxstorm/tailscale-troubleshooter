@@ -13,6 +13,7 @@ from tailscale_troubleshooter.configuration import (
     DEFAULT_API_MAX_CALLS,
     DEFAULT_API_TIMEOUT,
     MAX_CONFIGURATION_LIMIT,
+    ApiWarning,
     ConfigurationAssessment,
     ConfigurationInvestigator,
     create_api_client,
@@ -27,12 +28,19 @@ from tailscale_troubleshooter.connectivity import (
     render_json,
     render_preflight_human,
     render_preflight_json,
+    resolve_target,
+    unresolved_connectivity,
 )
 from tailscale_troubleshooter.debug import (
     ProviderCache,
     TraceCollector,
     debug_enabled,
     render_human_trace,
+)
+from tailscale_troubleshooter.guidance import render_plain_language
+from tailscale_troubleshooter.provider_context import (
+    ProviderContextError,
+    build_provider_context,
 )
 from tailscale_troubleshooter.services import (
     DEFAULT_NEBIUS_TIMEOUT,
@@ -44,7 +52,6 @@ from tailscale_troubleshooter.tavily import (
     DEFAULT_TAVILY_MAX_RESULTS,
     DEFAULT_TAVILY_TIMEOUT,
     MAX_TAVILY_LIMIT,
-    retrieve_acl_remediation,
 )
 
 AI_SETUP_HELP = (
@@ -54,9 +61,13 @@ AI_SETUP_HELP = (
     "Default model: deepseek-ai/DeepSeek-V4-Flash.\n"
     "Default AI timeout: 30 seconds.\n"
     "Automatic API evaluation uses TAILSCALE_API_KEY after ready local preflight.\n"
-    "Automatic ACL documentation guidance uses TAVILY_API_KEY after qualifying evidence.\n"
+    "Nebius can request bounded official Tailscale guidance with TAVILY_API_KEY.\n"
     "Local policy analysis can show a review-required ACL or grant fragment; it never\n"
     "applies a policy change.\n"
+    "Normal output explains results in plain language; use --debug for technical detail.\n"
+    "Diagnosis weighs peer key state, device identity, policy, routes, and host service evidence.\n"
+    "Questions accept one Tailscale IP, short device name, or exact MagicDNS FQDN.\n"
+    "Device names resolve only from local Tailscale status; public DNS is never queried.\n"
     "Use --debug or TAILSCALE_TROUBLESHOOTER_DEBUG=1 for sanitized provider traces.\n"
     "Interactive terminals show concise assessment progress and safe final text; JSON does not.\n"
     "You can put the same values in a .env file. Tailscale and Nebius settings are\n"
@@ -109,7 +120,9 @@ def _interactive_reporter(
 def evaluate(
     question: Annotated[
         str,
-        typer.Argument(help="Quote a connectivity question containing one IP target."),
+        typer.Argument(
+            help="Quote a connectivity question containing one Tailscale IP or device name."
+        ),
     ],
     port: Annotated[
         int | None, typer.Option(help="TCP port to check after Tailscale ping.")
@@ -176,7 +189,8 @@ def evaluate(
     except InputError as exc:
         raise typer.BadParameter(str(exc), param_hint="question") from None
 
-    trace = TraceCollector() if debug_enabled(debug) else None
+    debug_active = debug_enabled(debug)
+    trace = TraceCollector() if debug_active else None
     cache = ProviderCache() if trace else None
     reporter, renderer = _interactive_reporter(json_output)
     preflight = check_tailscale_connection(timeout=timeout, expected_tailnet=tailnet)
@@ -202,6 +216,36 @@ def evaluate(
             if trace:
                 Console(stderr=True).print(render_human_trace(trace), markup=False)
         raise typer.Exit(1)
+
+    resolved_request, resolution_reason = resolve_target(request, preflight)
+    if resolution_reason:
+        if trace:
+            trace.record(
+                "tavily", "skipped", detail={"reason": "target_name_unresolved"}
+            )
+            trace.record(
+                "nebius", "skipped", detail={"reason": "target_name_unresolved"}
+            )
+        evaluation = replace(
+            unresolved_connectivity(request, resolution_reason), preflight=preflight
+        )
+        if json_output:
+            payload = json.loads(render_json(evaluation))
+            if trace:
+                payload["debug_trace"] = trace.public_events()
+            console.print(json.dumps(payload, indent=2, sort_keys=True), markup=False)
+        else:
+            output = (
+                render_human(evaluation)
+                if debug_active
+                else render_plain_language(evaluation, None)
+            )
+            console.print(Panel.fit(output, title="Connectivity result"))
+            if trace:
+                Console(stderr=True).print(render_human_trace(trace), markup=False)
+        raise typer.Exit(evaluation.exit_code)
+    assert resolved_request is not None
+    request = resolved_request
 
     evaluation = replace(collect_connectivity(request), preflight=preflight)
     if reporter:
@@ -229,37 +273,53 @@ def evaluate(
         assessment = investigator.initial_evidence()
         if reporter and assessment.policy_analysis:
             reporter.milestone("Evaluated local Tailscale access policy.")
-        if evaluation.exit_code:
-            assessment.remediation = retrieve_acl_remediation(
-                assessment,
-                timeout=tavily_timeout,
-                max_results=tavily_max_results,
-                trace=trace,
-                cache=cache,
-                on_progress=reporter.milestone if reporter else None,
-            )
-        elif trace:
+        if not evaluation.exit_code and trace:
             trace.record(
                 "tavily", "skipped", detail={"reason": "connectivity_established"}
             )
         if nebius_api_key_configured():
             try:
-                assessment = run_configuration_agent(
-                    investigator,
+                diagnostic_context = build_provider_context(
+                    request,
+                    (evaluation.tailscale_ping, evaluation.tcp),
                     assessment,
-                    model=model,
-                    timeout=ai_timeout,
-                    max_turns=agent_max_turns,
-                    trace=trace,
-                    cache=cache,
-                    reporter=reporter,
+                    (
+                        investigator.provider_diagnostics()
+                        if callable(getattr(investigator, "provider_diagnostics", None))
+                        else {}
+                    ),
                 )
-            except KeyboardInterrupt:
-                if renderer:
-                    renderer.finish()
-                if not json_output:
-                    console.print("[red]Interrupted.[/red]")
-                raise typer.Exit(130) from None
+            except ProviderContextError as exc:
+                assessment.warnings.append(
+                    ApiWarning(
+                        exc.args[0], "Provider diagnostic context was unavailable."
+                    )
+                )
+                if trace:
+                    trace.record("nebius", "skipped", detail={"reason": exc.args[0]})
+                diagnostic_context = None
+            if diagnostic_context is not None:
+                try:
+                    assessment = run_configuration_agent(
+                        investigator,
+                        assessment,
+                        model=model,
+                        timeout=ai_timeout,
+                        max_turns=agent_max_turns,
+                        trace=trace,
+                        cache=cache,
+                        reporter=reporter,
+                        probes=(evaluation.tailscale_ping, evaluation.tcp),
+                        documentation_timeout=tavily_timeout,
+                        documentation_max_results=tavily_max_results,
+                        diagnostic_context=diagnostic_context,
+                    )
+                except KeyboardInterrupt:
+                    if renderer:
+                        renderer.finish()
+                    if not json_output:
+                        console.print("[red]Interrupted.[/red]")
+                    raise typer.Exit(130) from None
         elif trace:
             trace.record("nebius", "key_lookup")
             trace.record("nebius", "skipped", detail={"reason": "unconfigured"})
@@ -276,9 +336,12 @@ def evaluate(
             payload["debug_trace"] = trace.public_events()
         console.print(json.dumps(payload, indent=2, sort_keys=True), markup=False)
     else:
-        output = render_human(evaluation)
-        if assessment:
-            output = f"{output}\n\n{render_configuration_human(assessment)}"
+        if debug_active:
+            output = render_human(evaluation)
+            if assessment:
+                output = f"{output}\n\n{render_configuration_human(assessment)}"
+        else:
+            output = render_plain_language(evaluation, assessment)
         console.print(Panel.fit(output, title="Connectivity result"))
         if trace:
             Console(stderr=True).print(render_human_trace(trace), markup=False)

@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from typing import Any, Literal, Protocol
 
 from tailscale_troubleshooter.configuration import (
+    AclRemediation,
     ApiEvidence,
     ApiWarning,
     ConfigurationAssessment,
@@ -20,8 +21,14 @@ from tailscale_troubleshooter.debug import (
     sanitize_response,
 )
 from tailscale_troubleshooter.policy import policy_context
+from tailscale_troubleshooter.provider_context import ProviderDiagnosticContext
 from tailscale_troubleshooter.streaming import AssessmentReporter
-from tailscale_troubleshooter.tavily import remediation_context
+from tailscale_troubleshooter.tavily import (
+    DEFAULT_TAVILY_MAX_RESULTS,
+    DEFAULT_TAVILY_TIMEOUT,
+    remediation_context,
+    retrieve_official_guidance,
+)
 
 RetrievalScope = Literal["official_tailscale_docs", "tailscale_github"]
 
@@ -62,6 +69,28 @@ CONFIGURATION_TOOLS = [
             "name": "source_posture",
             "description": "Retrieve sanitized posture evidence for the fixed source device.",
             "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "official_guidance",
+            "description": "Retrieve fixed-topic official Tailscale guidance when current evidence needs it.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "topic": {
+                        "type": "string",
+                        "enum": [
+                            "peer_authorization",
+                            "acl_grants",
+                            "routing",
+                            "host_firewall",
+                        ],
+                    }
+                },
+                "required": ["topic"],
+            },
         },
     },
     {
@@ -176,6 +205,10 @@ def run_configuration_agent(
     trace: TraceCollector | None = None,
     cache: ProviderCache | None = None,
     reporter: AssessmentReporter | None = None,
+    probes: Sequence[ProbeResult] = (),
+    documentation_timeout: float = DEFAULT_TAVILY_TIMEOUT,
+    documentation_max_results: int = DEFAULT_TAVILY_MAX_RESULTS,
+    diagnostic_context: ProviderDiagnosticContext | None = None,
 ) -> ConfigurationAssessment:
     """Run a bounded tool loop while retaining each sanitized result in context."""
     import os
@@ -218,11 +251,36 @@ def run_configuration_agent(
 
     selected_model = model or os.getenv("NEBIUS_MODEL") or DEFAULT_NEBIUS_MODEL
     if trace:
-        trace.record("nebius", "eligible", detail={"model": selected_model})
-    assessment_context = _assessment_context(assessment)
+        trace.record(
+            "nebius",
+            "eligible",
+            detail={
+                "model": selected_model,
+                "context_available": diagnostic_context is not None,
+                "context_bytes": diagnostic_context.metadata["bytes"]
+                if diagnostic_context
+                else 0,
+                "context_redactions": diagnostic_context.metadata["redactions"]
+                if diagnostic_context
+                else 0,
+                "context_sections": diagnostic_context.metadata["sections"]
+                if diagnostic_context
+                else [],
+            },
+        )
+    assessment_context = (
+        diagnostic_context.serialized
+        if diagnostic_context
+        else _assessment_context(assessment, probes)
+    )
     cache_key = ProviderCache.key(
         "nebius",
-        {"model": selected_model, "assessment": json.loads(assessment_context)},
+        {
+            "model": selected_model,
+            "context_digest": diagnostic_context.digest
+            if diagnostic_context
+            else json.loads(assessment_context),
+        },
     )
     if cache:
         cache_state, cached = cache.get("nebius", cache_key)
@@ -279,10 +337,14 @@ def run_configuration_agent(
             {
                 "role": "system",
                 "content": (
-                    "Investigate only the supplied sanitized Tailscale configuration "
-                    "evidence. Use tools only when they add needed evidence. Do not "
-                    "invent ACL or posture findings or source citations. Final responses must be JSON with "
-                    "observations, candidate_causes, confidence, unresolved_checks, and next_steps."
+                    "Investigate only the supplied redacted local probe and Tailscale "
+                    "configuration evidence. Weigh peer authorization or node-key state, "
+                    "device identity, ACL/grants, routing, service, and host-firewall "
+                    "hypotheses; do not assume ACLs explain a failed probe. Use tools only "
+                    "when they add needed evidence. official_guidance accepts only its fixed "
+                    "topic enum. Do not invent findings or citations. Final responses must be "
+                    "JSON with observations, candidate_causes, confidence, unresolved_checks, "
+                    "and next_steps."
                 ),
             },
             {"role": "user", "content": assessment_context},
@@ -343,7 +405,16 @@ def run_configuration_agent(
                 name = tool_call.get("name") if isinstance(tool_call, dict) else None
                 if reporter:
                     reporter.milestone("Collecting additional configuration evidence.")
-                evidence, warning = investigator.run_tool(name or "")
+                if name == "official_guidance":
+                    evidence, warning = _run_official_guidance_tool(
+                        tool_call,
+                        assessment,
+                        timeout=documentation_timeout,
+                        max_results=documentation_max_results,
+                        diagnostic_context=diagnostic_context,
+                    )
+                else:
+                    evidence, warning = investigator.run_tool(name or "")
                 if trace:
                     trace.record(
                         "nebius.tool",
@@ -408,12 +479,18 @@ def run_configuration_agent(
     return assessment
 
 
-def _assessment_context(assessment: ConfigurationAssessment) -> str:
+def _assessment_context(
+    assessment: ConfigurationAssessment, probes: Sequence[ProbeResult] = ()
+) -> str:
     return json.dumps(
         {
             "evidence": [
                 {"source": evidence.source, "findings": list(evidence.findings)}
                 for evidence in assessment.evidence
+            ],
+            "local_probes": [
+                {"name": probe.name, "status": probe.status, "reason": probe.reason}
+                for probe in probes
             ],
             "warnings": [warning.category for warning in assessment.warnings],
             "official_documentation": remediation_context(assessment.remediation),
@@ -429,6 +506,32 @@ def _tool_context(evidence: ApiEvidence | None, warning: ApiWarning | None) -> s
             {"source": evidence.source, "findings": list(evidence.findings)}
         )
     return json.dumps({"warning": warning.category if warning else "tool_unavailable"})
+
+
+def _run_official_guidance_tool(
+    tool_call: Any,
+    assessment: ConfigurationAssessment,
+    *,
+    timeout: float,
+    max_results: int,
+    diagnostic_context: ProviderDiagnosticContext | None,
+) -> tuple[ApiEvidence | None, ApiWarning | None]:
+    arguments = tool_call.get("args") if isinstance(tool_call, dict) else None
+    topic = arguments.get("topic") if isinstance(arguments, dict) else None
+    sources, warning = retrieve_official_guidance(
+        topic,
+        timeout=timeout,
+        max_results=max_results,
+        diagnostic_context=diagnostic_context,
+    )
+    if warning:
+        return None, ApiWarning(warning.category, warning.message)
+    if assessment.remediation is None:
+        assessment.remediation = AclRemediation()
+    assessment.remediation.sources.extend(sources)
+    return ApiEvidence(
+        "official_guidance", (f"topic={topic}", f"sources={len(sources)}")
+    ), None
 
 
 def _parse_conclusion(

@@ -91,7 +91,31 @@ def evaluate_policy(
             "The policy includes constructs outside the supported ACL or grant subset."
         )
     if rule_count == 0:
-        return _indeterminate("No supported ACL or direct grant rules were available.")
+        if "acls" not in policy:
+            return PolicyAnalysis(
+                "matching_allow",
+                ("default_allow_all_policy_applies",),
+                "high",
+                (
+                    "No ACL section is defined, so Tailscale's default allow-all policy applies.",
+                ),
+            )
+        fragment = _suggest_fragment(
+            acl_rules, grants, source_selectors, target_selectors, request
+        )
+        if fragment is None:
+            return _indeterminate(
+                "A unique safe source or target selector is unavailable for a policy suggestion."
+            )
+        return PolicyAnalysis(
+            "missing_allow",
+            ("explicit_empty_acl_policy_denies_requested_flow",),
+            "high",
+            (
+                "The explicit empty ACL policy denies this flow; review the proposed fragment with a tailnet policy administrator before applying it.",
+            ),
+            fragment,
+        )
 
     fragment = _suggest_fragment(
         acl_rules, grants, source_selectors, target_selectors, request
@@ -136,17 +160,14 @@ def _indeterminate(check: str) -> PolicyAnalysis:
 def _source_selectors(device: dict[str, Any]) -> tuple[str, ...] | None:
     tags = _tags(device)
     user = device.get("user")
-    selectors = tuple(tags) + ((user,) if isinstance(user, str) and user else ())
-    return selectors if len(selectors) == 1 else None
+    selectors = tags + ((user,) if isinstance(user, str) and user else ())
+    return selectors or None
 
 
 def _target_selectors(device: dict[str, Any], target_ip: str) -> tuple[str, ...] | None:
     tags = _tags(device)
-    if len(tags) == 1:
-        return (tags[0], target_ip)
-    if not tags:
-        return (target_ip,)
-    return None
+    user = device.get("user")
+    return tags + (target_ip,) + ((user,) if isinstance(user, str) and user else ())
 
 
 def _tags(device: dict[str, Any]) -> tuple[str, ...]:
@@ -170,7 +191,7 @@ def _matches_acl(
     if not _string_list(src) or not _string_list(dst):
         return None
     return any(_matches_source(selector, source) for selector in src) and any(
-        _matches_acl_destination(selector, target, port) for selector in dst
+        _matches_acl_destination(selector, source, target, port) for selector in dst
     )
 
 
@@ -200,11 +221,16 @@ def _matches_source(selector: str, source: tuple[str, ...]) -> bool:
     return selector in source or selector == "autogroup:member"
 
 
-def _matches_acl_destination(selector: str, target: tuple[str, ...], port: int) -> bool:
+def _matches_acl_destination(
+    selector: str, source: tuple[str, ...], target: tuple[str, ...], port: int
+) -> bool:
     destination, separator, port_selector = selector.rpartition(":")
-    if not separator or destination not in target:
+    if not separator:
         return False
-    return port_selector == str(port) or port_selector == "*"
+    return (port_selector == str(port) or port_selector == "*") and (
+        destination in target
+        or (destination == "autogroup:self" and _shared_user(source, target))
+    )
 
 
 def _matches_grant_ip(selector: str, port: int) -> bool:
@@ -219,7 +245,12 @@ def _suggest_fragment(
     target: tuple[str, ...],
     request: ConnectivityRequest,
 ) -> dict[str, Any] | None:
-    source_selector = source[0]
+    source_tag = next(
+        (selector for selector in source if selector.startswith("tag:")), None
+    )
+    source_selector = _suggestion_source_selector(source)
+    if source_selector is None:
+        return None
     target_tag = next(
         (selector for selector in target if selector.startswith("tag:")), None
     )
@@ -231,8 +262,33 @@ def _suggest_fragment(
             "dst": [target_tag],
             "ip": [f"tcp:{request.port}"],
         }
+    shared_user = _shared_user(source, target)
+    if shared_user and not source_tag and not target_tag:
+        return {
+            "action": "accept",
+            "src": [shared_user],
+            "dst": [f"autogroup:self:{request.port}"],
+        }
     return {
         "action": "accept",
         "src": [source_selector],
         "dst": [f"{target[0]}:{request.port}"],
     }
+
+
+def _shared_user(source: tuple[str, ...], target: tuple[str, ...]) -> str | None:
+    source_users = {selector for selector in source if "@" in selector}
+    target_users = {selector for selector in target if "@" in selector}
+    shared = source_users & target_users
+    return next(iter(shared)) if len(shared) == 1 else None
+
+
+def _suggestion_source_selector(source: tuple[str, ...]) -> str | None:
+    tags = tuple(selector for selector in source if selector.startswith("tag:"))
+    if len(tags) == 1:
+        # A device tag is a narrower, machine-specific ACL identity than its owner.
+        return tags[0]
+    if tags:
+        return None
+    users = tuple(selector for selector in source if not selector.startswith("tag:"))
+    return users[0] if len(users) == 1 else None

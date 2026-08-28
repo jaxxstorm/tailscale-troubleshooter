@@ -303,6 +303,14 @@ class ConfigurationInvestigator:
             )
         return assessment
 
+    def provider_diagnostics(self) -> dict[str, Any]:
+        """Return collected raw diagnostics only for the provider redaction boundary."""
+        return {
+            "source_device": self._source,
+            "target_device": self._target,
+            "tailnet_policy": self._policy,
+        }
+
     def run_tool(self, tool_name: str) -> tuple[ApiEvidence | None, ApiWarning | None]:
         if tool_name not in {
             "source_device",

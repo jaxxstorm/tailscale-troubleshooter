@@ -10,11 +10,14 @@ from tailscale_troubleshooter import tavily
 from tailscale_troubleshooter.configuration import ApiEvidence, ConfigurationAssessment
 from tailscale_troubleshooter.debug import ProviderCache, TraceCollector
 from tailscale_troubleshooter.policy import PolicyAnalysis
+from tailscale_troubleshooter.provider_context import ProviderDiagnosticContext
 from tailscale_troubleshooter.tavily import (
     ACL_DOCUMENTATION_QUERY,
+    DOCUMENTATION_QUERIES,
     TavilyDocumentationClient,
     TavilyError,
     retrieve_acl_remediation,
+    retrieve_official_guidance,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures" / "diagnostics"
@@ -56,6 +59,45 @@ def test_client_uses_fixed_official_documentation_query() -> None:
     assert "100.64" not in json.dumps(captured)
     assert len(sources) == 1
     assert sources[0].url == "https://tailscale.com/kb/1018/acls"
+
+
+def test_fixed_topic_guidance_rejects_free_form_search(monkeypatch) -> None:
+    monkeypatch.setenv("TAVILY_API_KEY", "test-key")
+    monkeypatch.setattr("tailscale_troubleshooter.tavily.load_dotenv", lambda: None)
+    captured: dict[str, object] = {}
+    client = TavilyDocumentationClient(
+        "test-key", 5, 2, requester=fixture_requester(captured)
+    )
+
+    client.search_documentation("host_firewall")
+    _, warning = retrieve_official_guidance(
+        "user supplied raw query", timeout=5, max_results=2
+    )
+
+    assert captured["query"]["query"] == DOCUMENTATION_QUERIES["host_firewall"]
+    assert warning.category == "guidance_topic_rejected"
+
+
+def test_fixed_topic_guidance_includes_redacted_diagnostic_context(monkeypatch) -> None:
+    monkeypatch.setenv("TAVILY_API_KEY", "test-key")
+    monkeypatch.setattr("tailscale_troubleshooter.tavily.load_dotenv", lambda: None)
+    captured: dict[str, object] = {}
+    context = ProviderDiagnosticContext(
+        '{"tailnet_policy":{"grants":[{"ip":["tcp:80"]}]}}',
+        "opaque-digest",
+        {"available": True, "bytes": 1, "redactions": 0, "sections": []},
+    )
+
+    retrieve_official_guidance(
+        "acl_grants",
+        timeout=5,
+        max_results=2,
+        requester=fixture_requester(captured),
+        diagnostic_context=context,
+    )
+
+    assert "Diagnostic context" in captured["query"]["query"]
+    assert '"grants"' in captured["query"]["query"]
 
 
 def test_remediation_is_cited_and_does_not_claim_a_denial(monkeypatch) -> None:
