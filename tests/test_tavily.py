@@ -8,6 +8,7 @@ import pytest
 
 from tailscale_troubleshooter import tavily
 from tailscale_troubleshooter.configuration import ApiEvidence, ConfigurationAssessment
+from tailscale_troubleshooter.debug import ProviderCache, TraceCollector
 from tailscale_troubleshooter.policy import PolicyAnalysis
 from tailscale_troubleshooter.tavily import (
     ACL_DOCUMENTATION_QUERY,
@@ -162,11 +163,16 @@ def test_remediation_preserves_sanitized_provider_failures(
     def fail(*args):
         raise TavilyError(category)
 
+    trace = TraceCollector()
     remediation = retrieve_acl_remediation(
-        acl_assessment(), timeout=5, max_results=3, requester=fail
+        acl_assessment(), timeout=5, max_results=3, requester=fail, trace=trace
     )
 
     assert remediation.warnings[0].category == category
+    assert any(
+        event["outcome"] == "failed" and event["detail"] == {"category": category}
+        for event in trace.public_events()
+    )
 
 
 def test_non_acl_evidence_does_not_load_tavily(monkeypatch) -> None:
@@ -195,3 +201,44 @@ def test_unresolved_target_skips_acl_documentation_retrieval(monkeypatch) -> Non
     )
 
     assert retrieve_acl_remediation(assessment, timeout=5, max_results=3) is None
+
+
+def test_remediation_reuses_only_validated_cached_sources(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("TAVILY_API_KEY", "test-key")
+    monkeypatch.setattr("tailscale_troubleshooter.tavily.load_dotenv", lambda: None)
+    calls = 0
+
+    def request(*args):
+        nonlocal calls
+        calls += 1
+        return json.loads((FIXTURES / "tavily-acl-results.json").read_text())
+
+    cache = ProviderCache(tmp_path)
+    first_trace = TraceCollector()
+    first = retrieve_acl_remediation(
+        acl_assessment(),
+        timeout=5,
+        max_results=3,
+        requester=request,
+        trace=first_trace,
+        cache=cache,
+    )
+    second_trace = TraceCollector()
+    second = retrieve_acl_remediation(
+        acl_assessment(),
+        timeout=5,
+        max_results=3,
+        requester=lambda *args: pytest.fail("cached request must not run"),
+        trace=second_trace,
+        cache=cache,
+    )
+
+    assert calls == 1
+    assert first.sources == second.sources
+    assert any(
+        event["stage"] == "tavily" and event["elapsed_ms"] is not None
+        for event in first_trace.public_events()
+    )
+    assert any(event["cache_state"] == "hit" for event in second_trace.public_events())

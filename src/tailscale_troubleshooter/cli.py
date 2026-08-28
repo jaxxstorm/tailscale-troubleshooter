@@ -28,8 +28,15 @@ from tailscale_troubleshooter.connectivity import (
     render_preflight_human,
     render_preflight_json,
 )
+from tailscale_troubleshooter.debug import (
+    ProviderCache,
+    TraceCollector,
+    debug_enabled,
+    render_human_trace,
+)
 from tailscale_troubleshooter.services import (
     DEFAULT_NEBIUS_TIMEOUT,
+    nebius_api_key_configured,
     run_configuration_agent,
 )
 from tailscale_troubleshooter.tavily import (
@@ -40,7 +47,7 @@ from tailscale_troubleshooter.tavily import (
 )
 
 AI_SETUP_HELP = (
-    "Optional AI summary setup:\n"
+    "Automatic AI assessment setup:\n"
     "  export NEBIUS_API_KEY='...'\n"
     "  export NEBIUS_MODEL='deepseek-ai/DeepSeek-V4-Flash'\n"
     "Default model: deepseek-ai/DeepSeek-V4-Flash.\n"
@@ -49,8 +56,9 @@ AI_SETUP_HELP = (
     "Automatic ACL documentation guidance uses TAVILY_API_KEY after qualifying evidence.\n"
     "Local policy analysis can show a review-required ACL or grant fragment; it never\n"
     "applies a policy change.\n"
-    "You can put the same values in a .env file. Tailscale settings are read after\n"
-    "ready preflight; Nebius settings are read only with --allow-ai."
+    "Use --debug or TAILSCALE_TROUBLESHOOTER_DEBUG=1 for sanitized provider traces.\n"
+    "You can put the same values in a .env file. Tailscale and Nebius settings are\n"
+    "read after ready preflight and available API evidence."
 )
 
 app = typer.Typer(
@@ -80,10 +88,11 @@ def evaluate(
     json_output: Annotated[
         bool, typer.Option("--json", help="Render the local evidence as JSON.")
     ] = False,
-    allow_ai: Annotated[
+    debug: Annotated[
         bool,
         typer.Option(
-            help="Allow an optional Nebius evidence summary after local checks."
+            "--debug",
+            help="Emit sanitized provider timing and cache trace data (or set TAILSCALE_TROUBLESHOOTER_DEBUG=1).",
         ),
     ] = False,
     api_timeout: Annotated[
@@ -99,7 +108,8 @@ def evaluate(
         typer.Option(help="Maximum Nebius configuration-agent turns (maximum 10)."),
     ] = DEFAULT_AGENT_MAX_TURNS,
     model: Annotated[
-        str | None, typer.Option(help="Nebius model override used with --allow-ai.")
+        str | None,
+        typer.Option(help="Nebius model override when NEBIUS_API_KEY is set."),
     ] = None,
     ai_timeout: Annotated[
         float,
@@ -130,16 +140,30 @@ def evaluate(
     except InputError as exc:
         raise typer.BadParameter(str(exc), param_hint="question") from None
 
+    trace = TraceCollector() if debug_enabled(debug) else None
+    cache = ProviderCache() if trace else None
     preflight = check_tailscale_connection(timeout=timeout, expected_tailnet=tailnet)
     if not preflight.ready:
+        if trace:
+            trace.record(
+                "tavily", "skipped", detail={"reason": "local_preflight_not_ready"}
+            )
+            trace.record(
+                "nebius", "skipped", detail={"reason": "local_preflight_not_ready"}
+            )
         if json_output:
-            console.print(render_preflight_json(preflight), markup=False)
+            payload = json.loads(render_preflight_json(preflight))
+            if trace:
+                payload["debug_trace"] = trace.public_events()
+            console.print(json.dumps(payload, indent=2, sort_keys=True), markup=False)
         else:
             console.print(
                 Panel.fit(
                     render_preflight_human(preflight), title="Local Tailscale state"
                 )
             )
+            if trace:
+                Console(stderr=True).print(render_human_trace(trace), markup=False)
         raise typer.Exit(1)
 
     evaluation = replace(collect_connectivity(request), preflight=preflight)
@@ -148,6 +172,13 @@ def evaluate(
     assessment = ConfigurationAssessment()
     if warning:
         assessment.warnings.append(warning)
+        if trace:
+            trace.record("tavily", "skipped", detail={"reason": "api_unavailable"})
+            trace.record(
+                "nebius",
+                "skipped",
+                detail={"reason": "api_unavailable"},
+            )
     elif client:
         investigator = ConfigurationInvestigator(
             client, preflight, request, api_max_calls
@@ -158,26 +189,41 @@ def evaluate(
                 assessment,
                 timeout=tavily_timeout,
                 max_results=tavily_max_results,
+                trace=trace,
+                cache=cache,
             )
-        if allow_ai:
+        elif trace:
+            trace.record(
+                "tavily", "skipped", detail={"reason": "connectivity_established"}
+            )
+        if nebius_api_key_configured():
             assessment = run_configuration_agent(
                 investigator,
                 assessment,
                 model=model,
                 timeout=ai_timeout,
                 max_turns=agent_max_turns,
+                trace=trace,
+                cache=cache,
             )
+        elif trace:
+            trace.record("nebius", "key_lookup")
+            trace.record("nebius", "skipped", detail={"reason": "unconfigured"})
 
     if json_output:
         payload = json.loads(render_json(evaluation))
         if assessment:
             payload["configuration_assessment"] = assessment.public_dict()
+        if trace:
+            payload["debug_trace"] = trace.public_events()
         console.print(json.dumps(payload, indent=2, sort_keys=True), markup=False)
     else:
         output = render_human(evaluation)
         if assessment:
             output = f"{output}\n\n{render_configuration_human(assessment)}"
         console.print(Panel.fit(output, title="Connectivity result"))
+        if trace:
+            Console(stderr=True).print(render_human_trace(trace), markup=False)
     raise typer.Exit(evaluation.exit_code)
 
 

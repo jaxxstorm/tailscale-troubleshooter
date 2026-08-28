@@ -1,6 +1,7 @@
 """Provider contracts and lazy Nebius evaluation helpers."""
 
 import json
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol
@@ -13,6 +14,11 @@ from tailscale_troubleshooter.configuration import (
     ConfigurationInvestigator,
 )
 from tailscale_troubleshooter.connectivity import ProbeResult
+from tailscale_troubleshooter.debug import (
+    ProviderCache,
+    TraceCollector,
+    sanitize_response,
+)
 from tailscale_troubleshooter.policy import policy_context
 from tailscale_troubleshooter.tavily import remediation_context
 
@@ -80,6 +86,16 @@ CONFIGURATION_TOOLS = [
 class ModelEvaluation:
     summary: str | None
     warning: str | None
+
+
+def nebius_api_key_configured() -> bool:
+    """Load local configuration after preflight and report whether Nebius can run."""
+    import os
+
+    from dotenv import load_dotenv
+
+    load_dotenv()
+    return bool(os.getenv("NEBIUS_API_KEY"))
 
 
 def evaluate_evidence(
@@ -150,6 +166,8 @@ def run_configuration_agent(
     timeout: float = DEFAULT_NEBIUS_TIMEOUT,
     max_turns: int = 4,
     model_factory: Any | None = None,
+    trace: TraceCollector | None = None,
+    cache: ProviderCache | None = None,
 ) -> ConfigurationAssessment:
     """Run a bounded tool loop while retaining each sanitized result in context."""
     import os
@@ -157,6 +175,8 @@ def run_configuration_agent(
     from dotenv import load_dotenv
 
     if not 1 <= max_turns <= 10:
+        if trace:
+            trace.record("nebius", "skipped", detail={"reason": "invalid_turn_limit"})
         assessment.warnings.append(
             ApiWarning(
                 "agent_limit_invalid", "Agent turn limit must be between 1 and 10."
@@ -164,13 +184,23 @@ def run_configuration_agent(
         )
         return assessment
     if not 0 < timeout <= MAX_NEBIUS_TIMEOUT:
+        if trace:
+            trace.record("nebius", "skipped", detail={"reason": "invalid_timeout"})
         assessment.warnings.append(
             ApiWarning("agent_timeout_invalid", "AI timeout is invalid.")
         )
         return assessment
 
     load_dotenv()
+    if trace:
+        trace.record("nebius", "key_lookup")
     if not os.getenv("NEBIUS_API_KEY"):
+        if trace:
+            trace.record(
+                "nebius",
+                "skipped",
+                detail={"reason": "unconfigured", "category": "nebius_key_missing"},
+            )
         assessment.warnings.append(
             ApiWarning(
                 "nebius_key_missing", "Set NEBIUS_API_KEY to enable AI evaluation."
@@ -179,6 +209,44 @@ def run_configuration_agent(
         return assessment
 
     selected_model = model or os.getenv("NEBIUS_MODEL") or DEFAULT_NEBIUS_MODEL
+    if trace:
+        trace.record("nebius", "eligible", detail={"model": selected_model})
+    assessment_context = _assessment_context(assessment)
+    cache_key = ProviderCache.key(
+        "nebius",
+        {"model": selected_model, "assessment": json.loads(assessment_context)},
+    )
+    if cache:
+        cache_state, cached = cache.get("nebius", cache_key)
+        if trace:
+            trace.record(
+                "nebius.cache",
+                cache_state,
+                cache_state=cache_state,
+                detail={"key_prefix": cache_key[:12]},
+            )
+        response = cached.get("response") if cached else None
+        if (
+            cache_state == "hit"
+            and isinstance(response, str)
+            and _is_valid_final_response(response)
+        ):
+            assessment.conclusion = _parse_conclusion(response, assessment)
+            if trace:
+                trace.record(
+                    "nebius",
+                    "completed",
+                    elapsed_ms=0,
+                    cache_state="hit",
+                    detail={"response": response},
+                )
+            return assessment
+        if cache_state == "hit":
+            cache.discard("nebius", cache_key)
+        if cache_state == "hit" and trace:
+            trace.record("nebius.cache", "invalid", cache_state="invalid")
+    elif trace:
+        trace.record("nebius.cache", "bypassed", cache_state="bypassed")
     try:
         from openai import APITimeoutError, AuthenticationError
 
@@ -186,6 +254,10 @@ def run_configuration_agent(
             from langchain_nebius import ChatNebius
 
             model_factory = ChatNebius
+        if trace:
+            trace.record(
+                "nebius", "constructing_model", detail={"model": selected_model}
+            )
         chat_model = model_factory(
             model=selected_model,
             temperature=0,
@@ -205,15 +277,45 @@ def run_configuration_agent(
                     "observations, candidate_causes, confidence, unresolved_checks, and next_steps."
                 ),
             },
-            {"role": "user", "content": _assessment_context(assessment)},
+            {"role": "user", "content": assessment_context},
         ]
-        for _turn in range(max_turns):
+        for turn in range(max_turns):
+            if trace:
+                trace.record("nebius.invoke", "started", detail={"turn": turn + 1})
+            started = time.monotonic()
             response = chat_model.invoke(messages)
+            elapsed_ms = _elapsed_ms(started)
             tool_calls = getattr(response, "tool_calls", []) or []
-            if not tool_calls:
-                assessment.conclusion = _parse_conclusion(
-                    _message_text(response), assessment
+            response_text = _message_text(response)
+            if trace:
+                trace.record(
+                    "nebius.invoke",
+                    "completed",
+                    elapsed_ms=elapsed_ms,
+                    detail={
+                        "turn": turn + 1,
+                        "tool_call_count": len(tool_calls),
+                        "response": response_text,
+                    },
                 )
+            if not tool_calls:
+                cached_response = sanitize_response(response_text)
+                assessment.conclusion = _parse_conclusion(cached_response, assessment)
+                if cache and turn == 0 and _is_valid_final_response(cached_response):
+                    cache_state = cache.set(
+                        "nebius", cache_key, {"response": cached_response}
+                    )
+                    if trace:
+                        trace.record(
+                            "nebius.cache",
+                            cache_state,
+                            cache_state=cache_state,
+                            detail={"key_prefix": cache_key[:12]},
+                        )
+                if trace:
+                    trace.record(
+                        "nebius", "completed", detail={"response": cached_response}
+                    )
                 return assessment
             messages.append(
                 {
@@ -225,6 +327,19 @@ def run_configuration_agent(
             for tool_call in tool_calls:
                 name = tool_call.get("name") if isinstance(tool_call, dict) else None
                 evidence, warning = investigator.run_tool(name or "")
+                if trace:
+                    trace.record(
+                        "nebius.tool",
+                        "completed",
+                        detail={
+                            "name": name or "unknown",
+                            "result": "evidence"
+                            if evidence
+                            else "warning"
+                            if warning
+                            else "empty",
+                        },
+                    )
                 if evidence:
                     assessment.evidence.append(evidence)
                 if warning:
@@ -247,12 +362,20 @@ def run_configuration_agent(
             unresolved_checks=("Configuration investigation limit reached.",),
             next_steps=("Review the collected configuration evidence manually.",),
         )
+        if trace:
+            trace.record("nebius", "limit_reached", detail={"max_turns": max_turns})
         return assessment
     except (APITimeoutError, TimeoutError):
+        if trace:
+            trace.record("nebius", "failed", detail={"category": "nebius_timeout"})
         assessment.warnings.append(
             ApiWarning("nebius_timeout", "Nebius evaluation timed out.")
         )
     except AuthenticationError:
+        if trace:
+            trace.record(
+                "nebius", "failed", detail={"category": "nebius_authentication_failed"}
+            )
         assessment.warnings.append(
             ApiWarning(
                 "nebius_authentication_failed",
@@ -260,6 +383,8 @@ def run_configuration_agent(
             )
         )
     except Exception:  # noqa: BLE001 - provider SDK failures have no common base class
+        if trace:
+            trace.record("nebius", "failed", detail={"category": "nebius_unavailable"})
         assessment.warnings.append(
             ApiWarning("nebius_unavailable", "Nebius evaluation was unavailable.")
         )
@@ -321,6 +446,21 @@ def _string_tuple(value: Any) -> tuple[str, ...]:
     return tuple(item for item in value if isinstance(item, str))
 
 
+def _is_valid_final_response(text: str) -> bool:
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    required_fields = {
+        "observations",
+        "candidate_causes",
+        "confidence",
+        "unresolved_checks",
+        "next_steps",
+    }
+    return isinstance(payload, dict) and required_fields <= payload.keys()
+
+
 def _evidence_observations(evidence: Sequence[ApiEvidence]) -> list[str]:
     return [f"{item.source}: {', '.join(item.findings)}" for item in evidence]
 
@@ -343,3 +483,7 @@ def _message_text(message: Any) -> str:
             if isinstance(block, dict) and block.get("type") == "text"
         )
     return str(content)
+
+
+def _elapsed_ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)

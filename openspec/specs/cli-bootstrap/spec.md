@@ -19,7 +19,7 @@ The console command SHALL accept a natural-language connectivity question and
 optional connectivity-check options. When invoked with a valid question, it
 SHALL run the bounded local connectivity workflow. It SHALL not collect
 diagnostics beyond the specified target probes or make an external request
-unless AI evaluation is explicitly enabled.
+unless an eligible provider is configured.
 
 #### Scenario: Run a connectivity question
 - **WHEN** a user invokes the console command with a connectivity question containing one target
@@ -32,7 +32,7 @@ unless AI evaluation is explicitly enabled.
 ### Requirement: Standard command help
 The console command SHALL expose standard help output through the CLI framework
 and SHALL document the question argument, `--port`, `--timeout`, `--json`,
-`--allow-ai`, `--model`, and `--ai-timeout` options. It SHALL include new-user
+`--model`, and `--ai-timeout` options. It SHALL include new-user
 setup guidance for `NEBIUS_API_KEY` and optional `NEBIUS_MODEL`, the default
 model and AI timeout, an `export` example, and the supported `.env` alternative.
 
@@ -43,7 +43,7 @@ model and AI timeout, an `export` example, and the supported `.env` alternative.
 ### Requirement: Documented local bootstrap
 The repository SHALL document the supported `uv` installation and execution
 command, the Python version requirement, local Tailscale prerequisite, and that
-provider credentials are required only for explicitly enabled AI evaluation.
+provider credentials are required only for configured provider evaluation.
 
 #### Scenario: New user follows setup documentation
 - **WHEN** a user follows the documented bootstrap instructions

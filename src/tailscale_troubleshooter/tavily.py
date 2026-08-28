@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -17,6 +18,11 @@ from tailscale_troubleshooter.configuration import (
     ConfigurationAssessment,
     SourceCitation,
     TavilyWarning,
+)
+from tailscale_troubleshooter.debug import (
+    ProviderCache,
+    TraceCollector,
+    sanitize_response,
 )
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
@@ -92,18 +98,66 @@ def retrieve_acl_remediation(
     timeout: float,
     max_results: int,
     requester: Requester | None = None,
+    trace: TraceCollector | None = None,
+    cache: ProviderCache | None = None,
 ) -> AclRemediation | None:
     """Retrieve cited guidance only for failed requests with ACL evidence."""
     if not _has_acl_policy_evidence(assessment):
+        if trace:
+            trace.record("tavily", "skipped", detail={"reason": "ineligible"})
         return None
     remediation = _remediation_for_policy_analysis(assessment)
+    if trace:
+        trace.record("tavily", "eligible")
+    cache_key = ProviderCache.key(
+        "tavily",
+        {"query": ACL_DOCUMENTATION_QUERY, "max_results": max_results},
+    )
+    if cache:
+        cache_state, cached = cache.get("tavily", cache_key)
+        if trace:
+            trace.record(
+                "tavily.cache",
+                cache_state,
+                cache_state=cache_state,
+                detail={"key_prefix": cache_key[:12]},
+            )
+        if cache_state == "hit" and cached:
+            sources = _cached_sources(cached, max_results)
+            if sources:
+                remediation.sources = sources
+                if trace:
+                    trace.record(
+                        "tavily",
+                        "completed",
+                        elapsed_ms=0,
+                        cache_state="hit",
+                        detail=_source_debug_detail(sources),
+                    )
+                return remediation
+            cache.discard("tavily", cache_key)
+            if trace:
+                trace.record("tavily.cache", "invalid", cache_state="invalid")
+    elif trace:
+        trace.record("tavily.cache", "bypassed", cache_state="bypassed")
+    if trace:
+        trace.record("tavily", "key_lookup")
     client, warning = create_tavily_client(
         timeout=timeout, max_results=max_results, requester=requester
     )
     if warning:
+        if trace:
+            trace.record(
+                "tavily",
+                "skipped",
+                detail={"reason": "unconfigured", "category": warning.category},
+            )
         remediation.warnings.append(warning)
         return remediation
     assert client is not None
+    if trace:
+        trace.record("tavily.invoke", "started")
+    started = time.monotonic()
     try:
         remediation.sources = client.search_acl_documentation()
     except TavilyError as exc:
@@ -112,11 +166,25 @@ def retrieve_acl_remediation(
                 exc.category, "Tavily documentation retrieval was unavailable."
             )
         )
+        if trace:
+            trace.record(
+                "tavily",
+                "failed",
+                elapsed_ms=_elapsed_ms(started),
+                detail={"category": exc.category},
+            )
         return remediation
     except TimeoutError:
         remediation.warnings.append(
             TavilyWarning("tavily_timeout", "Tavily documentation retrieval timed out.")
         )
+        if trace:
+            trace.record(
+                "tavily",
+                "failed",
+                elapsed_ms=_elapsed_ms(started),
+                detail={"category": "tavily_timeout"},
+            )
         return remediation
     except Exception:  # noqa: BLE001 - injected/provider failures have no common base
         remediation.warnings.append(
@@ -125,7 +193,43 @@ def retrieve_acl_remediation(
                 "Tavily documentation retrieval was unavailable.",
             )
         )
+        if trace:
+            trace.record(
+                "tavily",
+                "failed",
+                elapsed_ms=_elapsed_ms(started),
+                detail={"category": "tavily_request_failed"},
+            )
         return remediation
+    if trace:
+        trace.record(
+            "tavily",
+            "completed",
+            elapsed_ms=_elapsed_ms(started),
+            detail=_source_debug_detail(remediation.sources),
+        )
+    if cache and remediation.sources:
+        state = cache.set(
+            "tavily",
+            cache_key,
+            {
+                "sources": [
+                    {
+                        "title": sanitize_response(source.title),
+                        "url": sanitize_response(source.url),
+                        "excerpt": sanitize_response(source.excerpt),
+                    }
+                    for source in remediation.sources
+                ]
+            },
+        )
+        if trace:
+            trace.record(
+                "tavily.cache",
+                state,
+                cache_state=state,
+                detail={"key_prefix": cache_key[:12]},
+            )
     if not remediation.sources:
         remediation.warnings.append(
             TavilyWarning(
@@ -134,6 +238,38 @@ def retrieve_acl_remediation(
             )
         )
     return remediation
+
+
+def _cached_sources(value: dict[str, Any], max_results: int) -> list[SourceCitation]:
+    sources = value.get("sources")
+    if not isinstance(sources, list) or not 1 <= len(sources) <= max_results:
+        return []
+    sanitized = [
+        source
+        for item in sources
+        if isinstance(item, dict)
+        and (source := _sanitize_source({**item, "content": item.get("excerpt")}))
+        is not None
+    ]
+    return sanitized if len(sanitized) == len(sources) else []
+
+
+def _elapsed_ms(started: float) -> int:
+    return round((time.monotonic() - started) * 1000)
+
+
+def _source_debug_detail(sources: list[SourceCitation]) -> dict[str, Any]:
+    return {
+        "source_count": len(sources),
+        "sources": [
+            {
+                "title": source.title,
+                "url": source.url,
+                "excerpt": source.excerpt,
+            }
+            for source in sources
+        ],
+    }
 
 
 def _remediation_for_policy_analysis(

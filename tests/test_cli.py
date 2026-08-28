@@ -1,5 +1,6 @@
 """Tests for the connectivity command-line workflow."""
 
+import json
 import subprocess
 import sys
 from pathlib import Path
@@ -59,7 +60,7 @@ def test_help_includes_ai_environment_setup() -> None:
 
     assert result.exit_code == 0
     assert "NEBIUS_API_KEY" in result.stdout
-    assert "--allow-ai" in result.stdout
+    assert "--allow-ai" not in result.stdout
     assert "--ai-timeout" in result.stdout
     assert "--tailnet" in result.stdout
     assert "--allow-api" not in result.stdout
@@ -95,6 +96,135 @@ def test_json_output_uses_same_local_verdict(monkeypatch) -> None:
 
     assert result.exit_code == 0
     assert '"verdict": "established"' in result.stdout
+
+
+def test_debug_json_is_opt_in_and_omits_sensitive_provider_values(monkeypatch) -> None:
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: reachable_evaluation()
+    )
+    monkeypatch.setattr(
+        cli, "create_api_client", lambda *args, **kwargs: (object(), None)
+    )
+
+    class Investigator:
+        def __init__(self, *args):
+            pass
+
+        @staticmethod
+        def initial_evidence():
+            return ConfigurationAssessment()
+
+    def retrieve(*args, **kwargs):
+        kwargs["trace"].record(
+            "tavily",
+            "completed",
+            detail={
+                "response": "Bearer secret-value tag:production 100.64.0.10",
+                "raw_policy": {"src": ["tag:production"]},
+            },
+        )
+
+    monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
+    monkeypatch.setattr(cli, "retrieve_acl_remediation", retrieve)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: unreachable_evaluation()
+    )
+
+    result = runner.invoke(
+        cli.app, ["can I access 100.64.0.10 on port 443", "--json", "--debug"]
+    )
+
+    payload = json.loads(result.stdout)
+    assert result.exit_code == 1
+    assert "debug_trace" in payload
+    trace_json = json.dumps(payload["debug_trace"])
+    assert "secret-value" not in trace_json
+    assert "tag:production" not in trace_json
+    assert '"src"' not in trace_json
+
+
+def test_debug_human_trace_is_written_to_stderr(monkeypatch) -> None:
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: reachable_evaluation()
+    )
+    monkeypatch.setattr(cli, "create_api_client", lambda *args, **kwargs: (None, None))
+
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10", "--debug"])
+
+    assert result.exit_code == 0
+    assert "Debug trace:" in result.stderr
+
+
+def test_debug_does_not_bypass_required_api_evidence(monkeypatch) -> None:
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: reachable_evaluation()
+    )
+    monkeypatch.setattr(cli, "create_api_client", lambda *args, **kwargs: (None, None))
+    monkeypatch.setattr(
+        cli,
+        "retrieve_acl_remediation",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Tavily must not run")
+        ),
+    )
+    monkeypatch.setattr(
+        cli,
+        "run_configuration_agent",
+        lambda *args, **kwargs: (_ for _ in ()).throw(
+            AssertionError("Nebius must not run")
+        ),
+    )
+
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10", "--debug"])
+
+    assert result.exit_code == 0
+
+
+def test_configured_nebius_runs_without_an_opt_in_flag(monkeypatch) -> None:
+    assessment = ConfigurationAssessment()
+    captured: dict[str, object] = {}
+
+    class Investigator:
+        def __init__(self, *args):
+            pass
+
+        @staticmethod
+        def initial_evidence():
+            return assessment
+
+    def run_agent(investigator, subject, **kwargs):
+        captured["investigator"] = investigator
+        captured["subject"] = subject
+        captured.update(kwargs)
+        return subject
+
+    monkeypatch.setattr(
+        cli, "check_tailscale_connection", lambda **kwargs: ready_preflight()
+    )
+    monkeypatch.setattr(
+        cli, "collect_connectivity", lambda request: reachable_evaluation()
+    )
+    monkeypatch.setattr(
+        cli, "create_api_client", lambda *args, **kwargs: (object(), None)
+    )
+    monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: True)
+    monkeypatch.setattr(cli, "run_configuration_agent", run_agent)
+
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443"])
+
+    assert result.exit_code == 0
+    assert captured["subject"] is assessment
 
 
 def test_invalid_question_does_not_collect(monkeypatch) -> None:
@@ -136,7 +266,7 @@ def test_nonready_preflight_skips_target_and_ai_work(monkeypatch) -> None:
 
     result = runner.invoke(
         cli.app,
-        ["can I access 100.64.0.10 on port 443", "--allow-ai"],
+        ["can I access 100.64.0.10 on port 443"],
     )
 
     assert result.exit_code == 1
@@ -225,7 +355,7 @@ def test_ai_without_available_api_does_not_construct_an_agent(monkeypatch) -> No
         ),
     )
 
-    result = runner.invoke(cli.app, ["can I access 100.64.0.10", "--allow-ai"])
+    result = runner.invoke(cli.app, ["can I access 100.64.0.10"])
 
     assert result.exit_code == 0
     assert "api_key_missing" in result.stdout
@@ -266,6 +396,7 @@ def test_failed_acl_evidence_automatically_retrieves_documentation(monkeypatch) 
     )
     monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
     monkeypatch.setattr(cli, "retrieve_acl_remediation", retrieve)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
 
     result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443", "--json"])
 
@@ -299,6 +430,7 @@ def test_established_connectivity_skips_tavily(monkeypatch) -> None:
         cli, "create_api_client", lambda *args, **kwargs: (object(), None)
     )
     monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
     monkeypatch.setattr(
         cli,
         "retrieve_acl_remediation",
@@ -347,6 +479,7 @@ def test_json_renders_local_policy_fragment_without_changing_exit_status(
     )
     monkeypatch.setattr(cli, "ConfigurationInvestigator", Investigator)
     monkeypatch.setattr(cli, "retrieve_acl_remediation", lambda *args, **kwargs: None)
+    monkeypatch.setattr(cli, "nebius_api_key_configured", lambda: False)
 
     result = runner.invoke(cli.app, ["can I access 100.64.0.10 on port 443", "--json"])
 

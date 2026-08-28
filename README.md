@@ -22,9 +22,31 @@ TCP socket check. Before either probe, it verifies that the local Tailscale
 daemon is connected. It reports whether those checks established connectivity;
 it does not diagnose the cause of a failure or change Tailscale configuration.
 
-Use `--help` for all options, including `--port`, `--timeout`, `--json`, and
-`--allow-ai`. Use `--tailnet <name>` to require a specific local tailnet before
+Use `--help` for all options, including `--port`, `--timeout`, and `--json`.
+Use `--tailnet <name>` to require a specific local tailnet before
 the target probes run.
+
+## Provider Debug Tracing
+
+Use `--debug` or set `TAILSCALE_TROUBLESHOOTER_DEBUG=1` to inspect the bounded
+Tavily and Nebius provider workflow. Human-readable trace lines are written to
+stderr; `--json` adds a `debug_trace` field while leaving normal JSON unchanged
+when debug is off. Enabling debug alone does not load credentials or construct a
+provider client.
+
+The trace records eligibility and skip reasons, cache state, model/tool metadata,
+provider failure categories, and invocation durations. It never includes API
+keys, headers, raw policy, proposed fragments, selectors, prompts, tool
+arguments, raw provider payloads, or command output. Any provider response
+excerpt is redacted and limited to 600 characters.
+
+While debug is enabled, validated Tavily sources and a first-turn, structured
+Nebius final response can be reused for 15 minutes from the private local cache
+at `$XDG_CACHE_HOME/tailscale-troubleshooter`, `~/.cache/tailscale-troubleshooter`,
+or `~/Library/Caches/tailscale-troubleshooter` on macOS. Cache keys are opaque
+SHA-256 values, entries use restrictive permissions, failed cache operations are
+ignored, and the cache retains at most 50 entries. Tool turns and unvalidated
+provider responses are never cached.
 
 ## Optional Configuration Evaluation
 
@@ -37,11 +59,11 @@ export TAILSCALE_API_KEY="..."
 uv run tailscale-troubleshooter "can I access 100.64.0.10 on port 443"
 ```
 
-Add `--allow-ai` to let the configured Nebius model make bounded follow-up calls
-over sanitized device, ACL, and posture evidence. The defaults permit at most
-six API calls and four agent turns; adjust them with `--api-max-calls` and
-`--agent-max-turns`. API and agent access are skipped when local Tailscale
-preflight is not ready.
+When `NEBIUS_API_KEY` is configured, the CLI automatically lets the Nebius model
+make bounded follow-up calls over sanitized device, ACL, and posture evidence.
+The defaults permit at most six API calls and four agent turns; adjust them with
+`--api-max-calls` and `--agent-max-turns`. API and agent access are skipped when
+local Tailscale preflight is not ready.
 
 ## ACL Documentation Guidance
 
@@ -67,28 +89,28 @@ fragment as a **review-required, non-applied** policy candidate. Unsupported or
 ambiguous policy constructs remain inconclusive; raw policy, device selectors,
 and the proposed fragment never leave the process.
 
-## Optional AI Summary
+## Automatic AI Assessment
 
-The local result is authoritative and needs no provider credentials. To request
-an additional Nebius configuration assessment, explicitly opt in to AI
-evaluation:
+The local result is authoritative and needs no provider credentials. When a
+Nebius API key is configured, the CLI automatically requests an additional
+configuration assessment after ready preflight and initial API evidence:
 
 ```console
 export NEBIUS_API_KEY="..."
 export NEBIUS_MODEL="deepseek-ai/DeepSeek-V4-Flash" # optional
-uv run tailscale-troubleshooter "can I access 100.64.0.10 on port 443" --allow-ai
+uv run tailscale-troubleshooter "can I access 100.64.0.10 on port 443"
 ```
 
 Alternatively, copy `.env.example` to `.env` and set the same values. The CLI
-loads Tailscale API settings only after ready local preflight and Nebius settings
-only with `--allow-ai`. It uses a 30-second Nebius request timeout by default;
+loads Tailscale and Nebius settings only after ready local preflight and API
+evidence are available. It uses a 30-second Nebius request timeout by default;
 override it with `--ai-timeout`. It never sends target IPs, ports, raw command
 output, or secrets to Nebius. Nebius requests use the current Token Factory API
 endpoint: `https://api.tokenfactory.nebius.com/v1/`.
 
 ## Current Scope
 
-Tavily GitHub issue research is not implemented yet. The optional Nebius
+Tavily GitHub issue research is not implemented yet. The configured Nebius
 integration receives only sanitized configuration evidence and validated official
 documentation context; it cannot change the local connectivity verdict.
 

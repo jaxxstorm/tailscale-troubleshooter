@@ -61,7 +61,7 @@ invalid input SHALL exit with status 2 before preflight runs.
 - **THEN** the system SHALL run the existing requested Tailscale and optional TCP probes
 
 #### Scenario: Preflight blocks AI evaluation
-- **WHEN** a user supplies `--allow-ai` but preflight is non-ready
+- **WHEN** `NEBIUS_API_KEY` is configured but preflight is non-ready
 - **THEN** the system SHALL not load provider configuration or contact Nebius
 
 ### Requirement: Safe local-state guidance

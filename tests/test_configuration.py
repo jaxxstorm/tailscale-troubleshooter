@@ -24,6 +24,7 @@ from tailscale_troubleshooter.connectivity import (
     TailscalePreflight,
     TailscaleState,
 )
+from tailscale_troubleshooter.debug import ProviderCache, TraceCollector
 from tailscale_troubleshooter.policy import PolicyAnalysis
 from tailscale_troubleshooter.services import run_configuration_agent
 
@@ -235,8 +236,13 @@ def test_agent_retains_tool_evidence_and_returns_conclusion(monkeypatch) -> None
                 },
             )()
 
+    trace = TraceCollector()
     result = run_configuration_agent(
-        subject, assessment, max_turns=3, model_factory=lambda **kwargs: FakeModel()
+        subject,
+        assessment,
+        max_turns=3,
+        model_factory=lambda **kwargs: FakeModel(),
+        trace=trace,
     )
 
     assert result.conclusion.confidence == "medium"
@@ -247,6 +253,57 @@ def test_agent_retains_tool_evidence_and_returns_conclusion(monkeypatch) -> None
         for message in messages_seen[1]
         if isinstance(message, dict)
     )
+    assert any(
+        event["stage"] == "nebius.tool"
+        and event["detail"] == {"name": "source_posture", "result": "evidence"}
+        for event in trace.public_events()
+    )
+
+
+def test_agent_reuses_only_first_turn_valid_final_response(
+    monkeypatch, tmp_path
+) -> None:
+    monkeypatch.setenv("NEBIUS_API_KEY", "test-key")
+    response = json.dumps(
+        {
+            "observations": ["Safe observation."],
+            "candidate_causes": [],
+            "confidence": "medium",
+            "unresolved_checks": [],
+            "next_steps": ["Review evidence."],
+        }
+    )
+    cache = ProviderCache(tmp_path)
+    calls = 0
+
+    class FinalModel:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            nonlocal calls
+            calls += 1
+            return type("Response", (), {"content": response, "tool_calls": []})()
+
+    first = run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: FinalModel(),
+        trace=TraceCollector(),
+        cache=cache,
+    )
+    trace = TraceCollector()
+    second = run_configuration_agent(
+        investigator(),
+        ConfigurationAssessment(),
+        model_factory=lambda **kwargs: pytest.fail("cached model must not construct"),
+        trace=trace,
+        cache=cache,
+    )
+
+    assert calls == 1
+    assert first.conclusion == second.conclusion
+    assert any(event["cache_state"] == "hit" for event in trace.public_events())
 
 
 def test_agent_limit_produces_inconclusive_conclusion(monkeypatch) -> None:

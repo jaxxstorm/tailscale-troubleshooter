@@ -23,19 +23,20 @@ a client, or making a request before qualification.
 
 ### Requirement: Nebius LangChain model contract
 The application SHALL provide a Nebius Token Factory LangChain chat-model factory
-that is constructed only when the user supplies `--allow-ai`. The factory SHALL
-use `NEBIUS_API_KEY` with `https://api.tokenfactory.nebius.com/v1/`, default to
+that is constructed automatically after ready local preflight and initial API
+evidence when `NEBIUS_API_KEY` is configured. The factory SHALL use
+`NEBIUS_API_KEY` with `https://api.tokenfactory.nebius.com/v1/`, default to
 `deepseek-ai/DeepSeek-V4-Flash`, allow `--model` or `NEBIUS_MODEL`, and apply a
 30-second `--ai-timeout` default with no provider retries. It SHALL report
 missing credentials, authentication failures, timeouts, or provider failure
 without preventing local results from being rendered.
 
 #### Scenario: Agent evaluation is enabled with credentials
-- **WHEN** a user supplies `--allow-ai` and required credentials
+- **WHEN** ready local preflight and initial API evidence are available with required credentials
 - **THEN** the system SHALL construct the configured Nebius model after initial API evidence is available
 
-#### Scenario: AI consent is absent
-- **WHEN** a user does not supply `--allow-ai`
+#### Scenario: Nebius key is absent
+- **WHEN** `NEBIUS_API_KEY` is not configured
 - **THEN** the system SHALL collect permitted local/API/Tavily evidence without constructing a Nebius model
 
 #### Scenario: Nebius rejects the API key
@@ -46,19 +47,22 @@ without preventing local results from being rendered.
 The connectivity command SHALL NOT load `.env`, import or construct a Nebius
 chat model, or make a provider request before ready local preflight. It SHALL
 load and use Tavily only after qualifying local/API evidence and a configured
-`TAVILY_API_KEY`; it SHALL load and use Nebius only when `--allow-ai` is
-supplied. Tavily GitHub retrieval SHALL remain non-operational.
+`TAVILY_API_KEY`; it SHALL load and use Nebius only when `NEBIUS_API_KEY` is
+configured after initial API evidence is available. Tavily GitHub retrieval SHALL
+remain non-operational. `--debug` and `TAILSCALE_TROUBLESHOOTER_DEBUG` SHALL
+only add sanitized lifecycle observation and SHALL not independently enable a
+provider.
 
 #### Scenario: Run without qualifying ACL evidence
 - **WHEN** a user runs a connectivity question without qualifying failed local/API ACL evidence
-- **THEN** the system SHALL not load Tavily configuration or contact Tavily
+- **THEN** the system SHALL not load Tavily configuration or contact Tavily, including when debug is enabled
 
-#### Scenario: Run without AI consent
-- **WHEN** a user runs a connectivity question without `--allow-ai`
-- **THEN** the system SHALL not load provider configuration or contact Nebius, while it MAY retrieve permitted official ACL documentation
+#### Scenario: Run without a Nebius key
+- **WHEN** a user runs a connectivity question without `NEBIUS_API_KEY`
+- **THEN** the system SHALL not contact Nebius, while it MAY retrieve permitted official ACL documentation and record a Nebius skip trace in debug mode
 
 ### Requirement: Stateful bounded configuration agent
-When API evidence is available and AI evaluation is authorized, the system SHALL
+When API evidence and `NEBIUS_API_KEY` are available, the system SHALL
 run a bounded agent loop over allowlisted configuration tools. It SHALL retain
 prior sanitized tool results in later model inputs, enforce configured maximum
 turns and API calls, reject duplicate or invalid calls, and force a final
@@ -79,6 +83,9 @@ metadata. It SHALL exclude raw policy, device selectors, proposed policy
 fragments, target IPs, ports, secrets, and uncited sources. The final conclusion
 SHALL distinguish observations, candidate configuration causes, confidence,
 unresolved checks, and safe next steps; it SHALL not override the local verdict.
+When debug tracing is enabled, bounded sanitized model response content and tool
+metadata MAY be rendered, but raw prompts, tool arguments, and provider payloads
+SHALL remain excluded.
 
 #### Scenario: Agent returns a conclusion
 - **WHEN** the model returns its final configuration assessment
@@ -86,7 +93,7 @@ unresolved checks, and safe next steps; it SHALL not override the local verdict.
 
 #### Scenario: Policy fragment is available
 - **WHEN** local policy analysis produces a review-required fragment
-- **THEN** the system SHALL provide Nebius only the sanitized policy outcome and whether a fragment exists
+- **THEN** the system SHALL provide Nebius only the sanitized policy outcome and whether a fragment exists, including in debug mode
 
 ### Requirement: Deferred GitHub research
 Tavily GitHub retrieval SHALL remain deferred until a later change specifies
